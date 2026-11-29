@@ -66,14 +66,13 @@ VL53 正前×1：
 
 ### 轉向／置中優先（Pi + UNO）— 機器人行為
 
-1. **不管距離**：人沒在畫面中央 → 先 `L`／`R` 轉到中央；置中後才依 UWB `F`／`S`  
-2. **預設 `TURN_MODE=continuous`**：持續柔和轉向（舊 pulse 會「只轉一下」）  
-3. **腳優先**：腳踝→膝→髖→框；只拍到腳也能跟轉  
-4. **出畫**：短寬限後 **自轉 `Z` 找人**（`LOST_SPIN_DIRECT=1`）  
-5. **UNO**：前進緩速 55；`L`／`R` 差速 72／18（夠轉得動）；`Z` 48  
-
-6. 鏡像永遠同向轉：`.env` `OFFSET_SIGN=-1`  
-7. 重燒 UNO + 更新 Pi `.py`／`.env` 後重跑
+1. **開啟跟隨不再送測試 `Z`**（舊 bug：一開跟隨就左轉丟目標）；先 `FOLLOW_SETTLE` 停穩  
+2. **大致置中且 ≥2m** → 可直接緩速 `F`（`FORWARD_OFFSET_MAX`）  
+3. **明顯偏離** → `L`／`R` 置中；`TURN_MODE=continuous`  
+4. **瞄準**：有肩／髖用上身；只有腳才用腳  
+5. **HSV**：鎖定時自動學衣物色；遺失重認 `HSV_REID_REACQUIRE=0.38`  
+6. **UNO**：前進 55；轉向 72／18；`Z` 48  
+7. 更新 Pi `.py`／`.env`；轉速有改才重燒 UNO
 
 ---
 
@@ -82,11 +81,11 @@ VL53 正前×1：
 ```bash
 mkdir -p ~/fall_follow && cd ~/fall_follow
 curl -fsSL -o fall_follow_car.py \
-  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/fall_follow_car.py"
+  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/follow-center-turn-1509/14_Fall_Follow_Car/fall_follow_car.py"
 curl -fsSL -o line_media.py \
-  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/line_media.py"
+  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/follow-center-turn-1509/14_Fall_Follow_Car/line_media.py"
 curl -fsSL -o requirements.txt \
-  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/requirements.txt"
+  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/follow-center-turn-1509/14_Fall_Follow_Car/requirements.txt"
 curl -fsSL -o .env.example \
   "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/.env.example"
 
