@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-reid-fix'
+APP_VERSION = 'fall-follow-2026-11-29-no-false-left'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -62,10 +62,16 @@ MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 START_DIST = float(os.getenv('START_DIST', '2.0'))
 STOP_DIST = float(os.getenv('STOP_DIST', '1.8'))
 # ===== 置中優先（距離再遠也先轉到畫面中央，再 UWB 前進）=====
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.20'))  # 偏出才轉（避免微偏就左轉丟目標）
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.10'))
-# 距離夠遠且大致置中 → 允許前進（減少「>2m 先左轉」）
-FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.28'))
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.25'))  # 偏出此值才轉
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.18'))  # 須小於 DEADZONE；回到此內立刻停轉
+# 距離夠遠且大致置中 → 允許前進
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.30'))
+# 鎖定短暫 LOST 但畫面仍有人：跟畫面中央最近的人（禁止空白自轉把中央人轉丟）
+SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
+    '0',
+    'false',
+    'False',
+}
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
 TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
 TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.35'))
@@ -755,23 +761,31 @@ def _reset_steer_pulse() -> None:
 
 
 def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
-  """人在畫面：依位置持續柔和轉向至中央；未置中絕不前進（與距離無關）。"""
+  """人在畫面：偏出死區才 L/R；一回到死區內立刻停轉（舊滯回會在「看起來置中」時還繼續左轉）。"""
   global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
 
-  enter = max(CENTER_DEADZONE, CENTER_EXIT + 0.02)
-  exit_dz = min(CENTER_EXIT, enter - 0.02)
+  enter = max(abs(CENTER_DEADZONE), 0.05)
+  # 停轉門檻：至少與死區一樣寬，避免卡在「視覺已置中仍持續 L」
+  stop_dz = max(abs(CENTER_EXIT), enter * 0.7)
+
+  # 最高優先：已在死區內 → 絕對不轉
+  if abs(offset) <= stop_dz:
+    _reset_steer_pulse()
+    return None, f'in-deadzone aim={aim_mode_note} off={offset:+.2f}'
+
+  if abs(offset) <= enter and steer_latch is None:
+    return None, f'in-deadzone aim={aim_mode_note} off={offset:+.2f}'
 
   if steer_latch == 'L':
-    held = now - steer_latch_since
-    if offset >= -exit_dz and held >= STEER_MIN_HOLD_SECONDS:
+    # 回到停轉帶或已越過中央偏右 → 立刻停，禁止繼續往左過衝
+    if offset >= -stop_dz:
       _reset_steer_pulse()
-      return None, f'centered via {aim_mode_note}'
+      return None, f'stop-L aim={aim_mode_note} off={offset:+.2f}'
     need = 'L'
   elif steer_latch == 'R':
-    held = now - steer_latch_since
-    if offset <= exit_dz and held >= STEER_MIN_HOLD_SECONDS:
+    if offset <= stop_dz:
       _reset_steer_pulse()
-      return None, f'centered via {aim_mode_note}'
+      return None, f'stop-R aim={aim_mode_note} off={offset:+.2f}'
     need = 'R'
   else:
     if offset < -enter:
@@ -783,9 +797,8 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
       steer_latch_since = now
       need = 'R'
     else:
-      return None, f'already centered ({aim_mode_note})'
+      return None, f'already centered ({aim_mode_note}) off={offset:+.2f}'
 
-  # 預設 continuous：未置中就持續 L/R（靠 UNO 小差速防暴衝）
   if TURN_MODE != 'pulse':
     return need, f'center-first {need} cont aim={aim_mode_note} off={offset:+.2f}'
 
@@ -894,6 +907,42 @@ def _stuck_recover(
   return 'S', follow_recovery_note
 
 
+def _follow_centered_motion(
+    offset: float,
+    distance: float | None,
+    dist_ok: bool,
+    prev_forward: bool,
+    now: float,
+    tag: str,
+) -> tuple[str, str, bool]:
+  """置中帶內：依 UWB 前進／停止；偏出才轉向。"""
+  roughly = abs(offset) <= max(FORWARD_OFFSET_MAX, CENTER_DEADZONE)
+  if roughly:
+    _reset_steer_pulse()
+    if not dist_ok or distance is None:
+      return 'S', f'{tag} centered UWB stale -> S', False
+    if distance >= START_DIST:
+      return 'F', f'{tag} near-center dist {distance:.2f}m -> F', True
+    if distance < STOP_DIST:
+      return 'S', f'{tag} near-center dist {distance:.2f}m -> S', False
+    if prev_forward:
+      return 'F', f'{tag} band {distance:.2f}m keep F', True
+    return 'S', f'{tag} band {distance:.2f}m keep S', False
+
+  turn_cmd, turn_note = _center_first_turn(offset, now)
+  if turn_cmd is not None:
+    return turn_cmd, f'{tag} {turn_note}', False
+  if not dist_ok or distance is None:
+    return 'S', f'{tag} centered UWB stale -> S', False
+  if distance >= START_DIST:
+    return 'F', f'{tag} centered dist {distance:.2f}m -> F', True
+  if distance < STOP_DIST:
+    return 'S', f'{tag} centered dist {distance:.2f}m -> S', False
+  if prev_forward:
+    return 'F', f'{tag} band keep F', True
+  return 'S', f'{tag} band keep S', False
+
+
 def decide_command(
     has_person: bool,
     offset: float,
@@ -906,6 +955,8 @@ def decide_command(
     tof_mm: int = 8190,
     tof_age: float = 999.0,
     now: float | None = None,
+    people_visible: int = 0,
+    nearest_offset: float = 0.0,
 ) -> tuple[str, str, bool]:
   global last_seen_offset, target_lost_since, search_spin_since
   global search_exhausted, stuck_forward_since, stuck_dist_ref, follow_recovery_note
@@ -915,7 +966,9 @@ def decide_command(
     now = time.time()
 
   # 正規化左右（鏡頭鏡像時 OFFSET_SIGN=-1）
-  offset = float(offset) * (OFFSET_SIGN if OFFSET_SIGN != 0 else 1.0)
+  sign = OFFSET_SIGN if OFFSET_SIGN != 0 else 1.0
+  offset = float(offset) * sign
+  nearest_offset = float(nearest_offset) * sign
 
   if fall_emergency:
     follow_recovery_note = ''
@@ -938,51 +991,33 @@ def decide_command(
 
   dist_ok = distance is not None and dist_age <= UWB_STALE_SECONDS
 
-  # 開啟跟隨後短暫穩定：避免一按跟隨就轉／自轉把人轉丟
+  # 開啟跟隨後短暫穩定（整段強制 S，不再例外放行轉向）
   if follow_engage_at is not None and (now - follow_engage_at) < FOLLOW_SETTLE_SECONDS:
     settle_left = FOLLOW_SETTLE_SECONDS - (now - follow_engage_at)
-    if has_person and abs(offset) >= 0.45:
-      # 人已在很邊緣才允許開始修方位
-      pass
-    else:
-      return 'S', f'follow settle {settle_left:.1f}s (hold)', False
+    return 'S', f'follow settle {settle_left:.1f}s hold', False
 
-  # 鎖定中但畫面丟目標 → 復原流程（非立刻 Z）
+  # 鎖定目標暫時 LOST，但畫面還有人：禁止自轉；改跟最靠近中央者
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
-    return _recover_when_target_lost(now)
-
-  # 重新看到指定人：清搜尋狀態
-  last_seen_offset = float(offset)
-  target_lost_since = None
-  search_spin_since = None
-  search_exhausted = False
-  follow_recovery_note = ''
-
-  # 距離夠遠且大致在中央帶 → 直接緩速前進（減少「>2m 先左轉」）
-  roughly_centered = abs(offset) <= max(FORWARD_OFFSET_MAX, CENTER_DEADZONE)
-  if roughly_centered and dist_ok and distance is not None and distance >= START_DIST:
-    _reset_steer_pulse()
-    cmd, status, nxt = 'F', f'near-center dist {distance:.2f}m -> forward', True
-  else:
-    turn_cmd, turn_note = _center_first_turn(offset, now)
-    if turn_cmd is not None:
-      cmd, status, nxt = turn_cmd, turn_note, False
-    elif not dist_ok:
-      cmd, status, nxt = 'S', 'centered but UWB stale -> stop', False
+    if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
+      follow_recovery_note = 'soft-lock: visible person (HSV pending)'
+      last_seen_offset = float(nearest_offset)
+      cmd, status, nxt = _follow_centered_motion(
+          nearest_offset, distance, dist_ok, prev_forward, now, 'soft',
+      )
     else:
-      assert distance is not None
-      if distance >= START_DIST:
-        cmd, status, nxt = 'F', f'centered dist {distance:.2f}m -> forward', True
-      elif distance < STOP_DIST:
-        cmd, status, nxt = 'S', f'centered dist {distance:.2f}m -> stop', False
-      elif prev_forward:
-        cmd, status, nxt = 'F', f'centered band {distance:.2f}m -> keep F', True
-      else:
-        cmd, status, nxt = 'S', f'centered band {distance:.2f}m -> keep S', False
+      return _recover_when_target_lost(now)
+  else:
+    last_seen_offset = float(offset)
+    target_lost_since = None
+    search_spin_since = None
+    search_exhausted = False
+    follow_recovery_note = ''
+    cmd, status, nxt = _follow_centered_motion(
+        offset, distance, dist_ok, prev_forward, now, 'lock',
+    )
 
-  # 正前 ToF：前進過近則停
   guarded, gnote = _apply_front_tof_guard(cmd, tof_mm, tof_age)
   if gnote:
     status = f'{status} | {gnote}'
@@ -1331,6 +1366,9 @@ def control_loop() -> None:
         )
 
       need_lock = locked is None
+      nearest_off = 0.0
+      if people:
+        nearest_off = float(min(people, key=lambda p: abs(p['offset']))['offset'])
       cmd, status, next_forward = decide_command(
           has_person,
           offset,
@@ -1343,7 +1381,15 @@ def control_loop() -> None:
           tof_mm=tof_snapshot,
           tof_age=tof_age,
           now=now,
+          people_visible=len(people),
+          nearest_offset=nearest_off,
       )
+      if following and cmd in {'L', 'R', 'Z'}:
+        print(
+            f'🧭 cmd={cmd} off={offset:+.2f} nearest={nearest_off:+.2f} '
+            f'lock={has_person} people={len(people)} | {status}',
+            flush=True,
+        )
 
       # 手動遙控：跟隨 OFF 時才生效；X 永遠可急停
       if man_cmd and now <= man_until:
