@@ -48,19 +48,21 @@ const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
 const bool ENABLE_TOF_AVOID = true;
 
-BMP73T104 myM1(2, DCMotor); // 左後
-BMP73T104 myM2(2, DCMotor); // 右後
-BMP73T104 myM3(2, DCMotor); // 右前（曾很燙）
-BMP73T104 myM4(2, DCMotor); // 左前 ← 若永遠不轉：查 M4 線／驅動通道／馬達
+// ※ 暫時繞過左前故障：只驅動後輪（M1 左後、M2 右後）；前輪 M3/M4 強制停
+BMP73T104 myM1(2, DCMotor); // 左後 ← 前進使用
+BMP73T104 myM2(2, DCMotor); // 右後 ← 前進／右轉使用
+BMP73T104 myM3(2, DCMotor); // 右前（停用）
+BMP73T104 myM4(2, DCMotor); // 左前（停用／故障）
 
 const float TRIM_M1 = 1.12;
-const float TRIM_M2 = 1.08;
-const float TRIM_M3 = 1.08;
-const float TRIM_M4 = 1.15;  // 左前加強（仍不動＝硬體）
+const float TRIM_M2 = 1.12;
+const float TRIM_M3 = 1.00;
+const float TRIM_M4 = 1.00;
 const int DIR_M1 = 1;
 const int DIR_M2 = 1;
 const int DIR_M3 = 1;
 const int DIR_M4 = 1;
+const bool REAR_DRIVE_ONLY = true;  // true：前進後兩輪；右轉只右後
 
 enum Cmd : char {
   CMD_NONE = 0,
@@ -96,23 +98,38 @@ void setSingleMotorSafe(BMP73T104 &motor, int rawSpeed, float trim, int dir) {
   delayMicroseconds(MOTOR_CMD_GAP_US);
 }
 
-void setLeftMotors(int speed) {
-  // 左輪無輸出時整車會永遠往左轉：每次下指令前清 OCP
-  myM1.clearOverCurrent();
+void stopFrontMotors() {
+  myM3.clearOverCurrent();
   delayMicroseconds(MOTOR_CMD_GAP_US);
   myM4.clearOverCurrent();
   delayMicroseconds(MOTOR_CMD_GAP_US);
-  setSingleMotorSafe(myM1, speed, TRIM_M1, DIR_M1);
-  setSingleMotorSafe(myM4, speed, TRIM_M4, DIR_M4);
+  setSingleMotorSafe(myM3, 0, TRIM_M3, DIR_M3);
+  setSingleMotorSafe(myM4, 0, TRIM_M4, DIR_M4);
+}
+
+// leftRear=M1, rightRear=M2；前輪一律 0
+void applyRearDrive(int leftRear, int rightRear) {
+  myM1.clearOverCurrent();
+  delayMicroseconds(MOTOR_CMD_GAP_US);
+  myM2.clearOverCurrent();
+  delayMicroseconds(MOTOR_CMD_GAP_US);
+  setSingleMotorSafe(myM1, leftRear, TRIM_M1, DIR_M1);
+  setSingleMotorSafe(myM2, rightRear, TRIM_M2, DIR_M2);
+  if (REAR_DRIVE_ONLY) {
+    stopFrontMotors();
+  } else {
+    setSingleMotorSafe(myM4, leftRear, TRIM_M4, DIR_M4);
+    setSingleMotorSafe(myM3, rightRear, TRIM_M3, DIR_M3);
+  }
+}
+
+void setLeftMotors(int speed) {
+  // 相容舊呼叫：後驅模式下只動左後
+  applyRearDrive(speed, curRight);
 }
 
 void setRightMotors(int speed) {
-  myM2.clearOverCurrent();
-  delayMicroseconds(MOTOR_CMD_GAP_US);
-  myM3.clearOverCurrent();
-  delayMicroseconds(MOTOR_CMD_GAP_US);
-  setSingleMotorSafe(myM2, speed, TRIM_M2, DIR_M2);
-  setSingleMotorSafe(myM3, speed, TRIM_M3, DIR_M3);
+  applyRearDrive(curLeft, speed);
 }
 
 void clearMotorFaults() {
@@ -152,13 +169,24 @@ void cmdToTargets(char cmd, int &L, int &R) {
       break;
     }
     case CMD_LEFT:
-      L = BASE_TURN_INNER;
-      R = BASE_TURN_SPEED;
+      // 後驅：只推右後 → 車頭往左
+      if (REAR_DRIVE_ONLY) {
+        L = 0;
+        R = BASE_TURN_SPEED;
+      } else {
+        L = BASE_TURN_INNER;
+        R = BASE_TURN_SPEED;
+      }
       break;
     case CMD_RIGHT:
-      // 右轉需要左前+左後都出力；左前 M4 壞掉時會只剩左後在轉
-      L = BASE_TURN_SPEED;
-      R = BASE_TURN_INNER;
+      // 後驅：只推左後 → 車頭往右（若改推右後反而會往左）
+      if (REAR_DRIVE_ONLY) {
+        L = BASE_TURN_SPEED;
+        R = 0;
+      } else {
+        L = BASE_TURN_SPEED;
+        R = BASE_TURN_INNER;
+      }
       break;
     case CMD_SPIN:
       L = -BASE_SPIN_SPEED;
@@ -206,8 +234,7 @@ void softApplyTargets(bool force) {
   int nR = stepToward(curRight, tgtRight, step);
   if (nL == curLeft && nR == curRight && !force) return;
 
-  setLeftMotors(nL);
-  setRightMotors(nR);
+  applyRearDrive(nL, nR);
   curLeft = nL;
   curRight = nR;
   lastApplyTime = now;
@@ -215,10 +242,11 @@ void softApplyTargets(bool force) {
   static int lastLogL = 9999;
   static int lastLogR = 9999;
   if (nL != lastLogL || nR != lastLogR) {
-    Serial.print(F("PWM L="));
+    Serial.print(F("REAR L(M1)="));
     Serial.print(nL);
-    Serial.print(F(" R="));
-    Serial.println(nR);
+    Serial.print(F(" R(M2)="));
+    Serial.print(nR);
+    Serial.println(F(" | front=OFF"));
     lastLogL = nL;
     lastLogR = nR;
   }
