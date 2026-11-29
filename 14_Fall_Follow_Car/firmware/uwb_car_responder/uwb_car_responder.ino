@@ -77,6 +77,7 @@ void msg_get_ts(const uint8_t *ts_field, uint32_t *ts) {
 bool is_motor_cmd(char c) {
   char u = toupper(c);
   return u == 'F' || u == 'B' || u == 'L' || u == 'R' ||
+         u == 'A' || u == 'D' ||
          u == 'Z' || u == 'S' || u == 'X';
 }
 

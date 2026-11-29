@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-no-false-steer'
+APP_VERSION = 'fall-follow-2026-11-29-soft-turn-stop'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -60,46 +60,45 @@ MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 
 # --- 跟隨參數 ---
 START_DIST = float(os.getenv('START_DIST', '3.0'))
-STOP_DIST = float(os.getenv('STOP_DIST', '2.5'))
+STOP_DIST = float(os.getenv('STOP_DIST', '2.8'))
+# UWB 若偏大（實際更近），設負值校正，例如 -0.8
+UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
+# 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
+FOLLOW_TOF_STOP_MM = int(os.getenv('FOLLOW_TOF_STOP_MM', '1600'))
 # ===== 置中優先（距離再遠也先轉到畫面中央，再 UWB 前進）=====
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.28'))  # 偏出此值才轉（略寬，減少假轉向）
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.18'))  # 須小於 DEADZONE；回到此內立刻停轉
-# 已停轉後才允許前進的偏離上限（勿大於死區）
-FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.20'))
-# 腳／下半身瞄準時死區加寬，避免走路換腳造成「跟一半突然偏轉」
-FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.6'))
-# 剛轉完先停這秒數再允許 F，避免轉歪後立刻直行撞人
-FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.45'))
-OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.55'))  # 0=不平滑；越大越跟舊值
-# 鎖定短暫 LOST 但畫面仍有人：跟最後方位那側的人（禁止空白自轉把人轉丟）
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.32'))  # 明顯偏了才微調
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.20'))
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.22'))
+FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.8'))
+FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.50'))
+OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.60'))
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
     'false',
     'False',
 }
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-# continuous：偏離持續 L/R；pulse：短轉→停看
-TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
-TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.35'))
-TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.20'))
-STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.30'))
-# 開啟跟隨後先穩定再動，避免一開跟隨就猛轉
+# 跟隨用短脈衝微調（手動 A/D 才是大力轉）
+TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.12'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.40'))
+STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.12'))
 FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
-# 有肩／髖用上身瞄準；只有腳／下半身入鏡用腳踝
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
 KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
 KP_FEET_CONF = float(os.getenv('KP_FEET_CONF', '0.12'))
-YOLO_CONF = float(os.getenv('YOLO_CONF', '0.28'))
+YOLO_CONF = float(os.getenv('YOLO_CONF', '0.25'))
 UWB_STALE_SECONDS = float(os.getenv('UWB_STALE_SECONDS', '1.0'))
 TOF_STALE_SECONDS = float(os.getenv('TOF_STALE_SECONDS', '1.0'))
 CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.12'))
 CMD_HEARTBEAT_SECONDS = float(os.getenv('CMD_HEARTBEAT_SECONDS', '0.8'))
-FRAME_WIDTH = int(os.getenv('FRAME_WIDTH', str(fall.FRAME_WIDTH)))
-FRAME_HEIGHT = int(os.getenv('FRAME_HEIGHT', str(fall.FRAME_HEIGHT)))
-YOLO_IMGSZ = int(os.getenv('YOLO_IMGSZ', '320'))
+# 提高解析度：舉手鎖定較穩（Pi5 可負擔）
+FRAME_WIDTH = int(os.getenv('FRAME_WIDTH', '1280'))
+FRAME_HEIGHT = int(os.getenv('FRAME_HEIGHT', '720'))
+YOLO_IMGSZ = int(os.getenv('YOLO_IMGSZ', '416'))
 STOP_FOLLOW_ON_FALL = os.getenv('STOP_FOLLOW_ON_FALL', '1').strip() not in {'0', 'false', 'False'}
 ENABLE_GESTURE_LOCK = os.getenv('ENABLE_GESTURE_LOCK', '1').strip() not in {'0', 'false', 'False'}
-GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '2.0'))
+GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '1.2'))
 # HSV：正常更新門檻／遺失重認門檻（舊版遺失時反而用 0.72 更嚴 → 紫色也認不回）
 HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.55'))
 HSV_REID_REACQUIRE = float(os.getenv('HSV_REID_REACQUIRE', '0.38'))
@@ -645,16 +644,22 @@ def extract_tracks(result, frame: np.ndarray) -> list[dict]:
 
 
 def hand_raised(kpts) -> bool:
-  """單手手腕高於同側肩膀。"""
+  """單手手腕高於同側肩膀（門檻放寬，較易舉手鎖定）。"""
   if kpts is None:
     return False
   # 5/6 肩, 9/10 腕
   for sh_i, wr_i in ((5, 9), (6, 10)):
-    sh = fall._kp_xy(kpts, sh_i, min_conf=0.3)
-    wr = fall._kp_xy(kpts, wr_i, min_conf=0.3)
-    if sh and wr and wr[1] < sh[1] - 20:
+    sh = fall._kp_xy(kpts, sh_i, min_conf=0.20)
+    wr = fall._kp_xy(kpts, wr_i, min_conf=0.20)
+    if sh and wr and wr[1] < sh[1] - 12:
       return True
   return False
+
+
+def _uwb_dist_m(distance: float | None) -> float | None:
+  if distance is None:
+    return None
+  return float(distance) + float(UWB_DIST_OFFSET_M)
 
 
 def _set_lock_template(person: dict) -> None:
@@ -969,8 +974,10 @@ def _follow_centered_motion(
     prev_forward: bool,
     now: float,
     tag: str,
+    tof_mm: int = 8190,
+    tof_age: float = 999.0,
 ) -> tuple[str, str, bool]:
-  """先置中轉向；停轉且過冷卻後才依 UWB 前進（避免轉歪立刻 F 撞人）。"""
+  """先微調置中；只有上身瞄準且夠遠才 F。只見腳不衝刺。"""
   turn_cmd, turn_note = _center_first_turn(offset, now)
   if turn_cmd is not None:
     return turn_cmd, f'{tag} {turn_note}', False
@@ -984,15 +991,25 @@ def _follow_centered_motion(
     left = FORWARD_AFTER_TURN_SECONDS - since_turn
     return 'S', f'{tag} post-turn hold {left:.2f}s (no F yet)', False
 
-  if not dist_ok or distance is None:
+  # 只見腳／下半身：人通常已在近處，只微調／停，禁止往腳衝
+  if aim_mode_note in {'feet', 'knees', 'legs-box'}:
+    return 'S', f'{tag} feet-only hold (no F) aim={aim_mode_note}', False
+
+  dist = _uwb_dist_m(distance) if dist_ok else None
+  tof_blocks = _tof_fresh(tof_age) and int(tof_mm) < FOLLOW_TOF_STOP_MM
+  if tof_blocks:
+    return 'S', f'{tag} ToF {tof_mm}mm < {FOLLOW_TOF_STOP_MM} stop F', False
+
+  if dist is None:
     return 'S', f'{tag} centered UWB stale -> S', False
-  if distance >= START_DIST:
-    return 'F', f'{tag} centered dist {distance:.2f}m -> F', True
-  if distance < STOP_DIST:
-    return 'S', f'{tag} centered dist {distance:.2f}m -> S', False
-  if prev_forward:
-    return 'F', f'{tag} band keep F', True
-  return 'S', f'{tag} band keep S', False
+  # 先判停止：≤STOP 必停（避免 UWB 偏大時一直 F 到 1.x m）
+  if dist <= STOP_DIST:
+    return 'S', f'{tag} stop dist {dist:.2f}m ≤ {STOP_DIST:.2f}m', False
+  if dist >= START_DIST:
+    return 'F', f'{tag} go dist {dist:.2f}m ≥ {START_DIST:.2f}m', True
+  if prev_forward and dist > STOP_DIST:
+    return 'F', f'{tag} band keep F {dist:.2f}m', True
+  return 'S', f'{tag} band keep S {dist:.2f}m', False
 
 
 def decide_command(
@@ -1061,6 +1078,7 @@ def decide_command(
         last_bias_dir = 'R'
       cmd, status, nxt = _follow_centered_motion(
           nearest_offset, distance, dist_ok, prev_forward, now, 'soft',
+          tof_mm=tof_mm, tof_age=tof_age,
       )
     else:
       return _recover_when_target_lost(now)
@@ -1076,6 +1094,7 @@ def decide_command(
     follow_recovery_note = ''
     cmd, status, nxt = _follow_centered_motion(
         offset, distance, dist_ok, prev_forward, now, 'lock',
+        tof_mm=tof_mm, tof_age=tof_age,
     )
 
   guarded, gnote = _apply_front_tof_guard(cmd, tof_mm, tof_age)
@@ -1273,7 +1292,10 @@ def draw_hud(
 
   follow_zh = '跟隨中' if following else '待機'
   fall_zh = '跌倒偵測' if detecting else ''
-  cmd_map = {'F': '前進', 'B': '倒退', 'L': '左轉', 'R': '右轉', 'Z': '搜尋', 'S': '停止', 'X': '急停'}
+  cmd_map = {
+      'F': '前進', 'B': '倒退', 'L': '微左', 'R': '微右',
+      'A': '左轉', 'D': '右轉', 'Z': '搜尋', 'S': '停止', 'X': '急停',
+  }
   cmd_zh = cmd_map.get(cmd, cmd)
   parts = [follow_zh]
   if fall_zh:
@@ -1479,7 +1501,7 @@ def control_loop() -> None:
         next_forward = False
       elif following:
         motor.send(cmd)
-      elif man_cmd and now <= man_until and man_cmd in {'F', 'B', 'L', 'R', 'S', 'X', 'Z'}:
+      elif man_cmd and now <= man_until and man_cmd in {'F', 'B', 'L', 'R', 'A', 'D', 'S', 'X', 'Z'}:
         motor.send(cmd, force=True)
         if man_cmd in {'S', 'X'}:
           next_forward = False
@@ -1711,9 +1733,9 @@ INDEX_HTML = """
             <span class="spacer"></span>
             <button id="btnF" class="on" data-hold="F">前進</button>
             <span class="spacer"></span>
-            <button id="btnL" class="accent" data-hold="L">左轉</button>
+            <button id="btnL" class="accent" data-hold="A">左轉</button>
             <button id="btnS" class="ghost" onclick="tap('S')">停止</button>
-            <button id="btnR" class="accent" data-hold="R">右轉</button>
+            <button id="btnR" class="accent" data-hold="D">右轉</button>
             <button id="btnZ" class="accent" data-hold="Z">自轉</button>
             <button id="btnB" class="ghost" data-hold="B">倒退</button>
             <span class="spacer"></span>
@@ -1758,7 +1780,7 @@ INDEX_HTML = """
   </main>
   <script>
     const AVOID = {{ avoid }};
-    const CMD_ZH = {F:'前進', B:'倒退', L:'左轉', R:'右轉', Z:'自轉', S:'停止', X:'緊急煞停'};
+    const CMD_ZH = {F:'前進', B:'倒退', L:'微左', R:'微右', A:'左轉', D:'右轉', Z:'自轉', S:'停止', X:'緊急煞停'};
     let holdTimer = null;
     let following = false;
 
@@ -2031,7 +2053,7 @@ def api_manual_cmd():
   global manual_cmd, manual_cmd_until
   data = request.get_json(silent=True) or {}
   cmd = str(data.get('cmd', 'S')).upper()[:1]
-  if cmd not in {'F', 'B', 'L', 'R', 'Z', 'S', 'X'}:
+  if cmd not in {'F', 'B', 'L', 'R', 'A', 'D', 'Z', 'S', 'X'}:
     return jsonify({'ok': False, 'error': 'invalid cmd'}), 400
   hold_ms = float(data.get('hold_ms', 300))
   hold_ms = max(80.0, min(hold_ms, 2000.0))
@@ -2106,6 +2128,16 @@ def status():
 if __name__ == '__main__':
   print(f'=== APP_VERSION={APP_VERSION} ===', flush=True)
   print(f'=== FILE={Path(__file__).resolve()} ===', flush=True)
+  print(
+      f'=== FOLLOW START={START_DIST:g}m STOP={STOP_DIST:g}m '
+      f'UWB_OFFSET={UWB_DIST_OFFSET_M:g} ToF_STOP={FOLLOW_TOF_STOP_MM}mm ===',
+      flush=True,
+  )
+  print(
+      f'=== CAMERA {FRAME_WIDTH}x{FRAME_HEIGHT} YOLO_IMGSZ={YOLO_IMGSZ} '
+      f'conf={YOLO_CONF:g} ===',
+      flush=True,
+  )
   print(f'=== FALL_SENSITIVITY={fall.FALL_SENSITIVITY:g} ===', flush=True)
   print(f'=== TRACKER={TRACKER_CFG} VL53=front-only AVOID_MM={AVOID_MM} ===', flush=True)
   uwb_reader.start()

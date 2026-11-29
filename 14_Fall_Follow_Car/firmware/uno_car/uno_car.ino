@@ -4,7 +4,7 @@
  * ※ 2026-11-25：改為僅 1 顆正前 VL53（不再用左前／右前／正後）。
  *
  * 接線：
- *   ESP32 GPIO17 (TX2) → UNO D10（SoftwareSerial RX，收 F/B/L/R/Z/S/X）
+ *   ESP32 GPIO17 (TX2) → UNO D10（SoftwareSerial RX，收 F/B/L/R/A/D/Z/S/X）
  *   UNO D11 (SoftSerial TX) → ESP32 GPIO16（回傳 O:mm）
  *   GND 共地
  *
@@ -35,13 +35,15 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -22;
 
-// 統一配速：前進約 70；左右轉外側 75 / 內側反轉 -40（差速太小會「轉一點就變直行」）
+// F≈70；跟隨微調 L/R=外側62/內側50；手動大力轉 A/D=外側75/內側-40；Z≈±65
 const int BASE_FORWARD_SPEED = 70;
 const int BASE_REVERSE_SPEED = 60;
 const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
-const int BASE_TURN_SPEED = 75;
-const int BASE_TURN_INNER = -40;
+const int BASE_TURN_SPEED = 62;       // L/R 跟隨微調（外側）
+const int BASE_TURN_INNER = 50;       // L/R 跟隨微調（內側，同向）
+const int BASE_HARD_TURN_SPEED = 75;  // A/D 手動大力轉
+const int BASE_HARD_TURN_INNER = -40;
 const int BASE_SPIN_SPEED = 65;
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
@@ -69,6 +71,8 @@ enum Cmd : char {
   CMD_REVERSE = 'B',
   CMD_LEFT = 'L',
   CMD_RIGHT = 'R',
+  CMD_HARD_LEFT = 'A',
+  CMD_HARD_RIGHT = 'D',
   CMD_SPIN = 'Z',
   CMD_STOP = 'S',
   CMD_BRAKE = 'X',
@@ -159,6 +163,14 @@ void cmdToTargets(char cmd, int &L, int &R) {
       L = BASE_TURN_SPEED;
       R = BASE_TURN_INNER;
       break;
+    case CMD_HARD_LEFT:
+      L = BASE_HARD_TURN_INNER;
+      R = BASE_HARD_TURN_SPEED;
+      break;
+    case CMD_HARD_RIGHT:
+      L = BASE_HARD_TURN_SPEED;
+      R = BASE_HARD_TURN_INNER;
+      break;
     case CMD_SPIN:
       L = -BASE_SPIN_SPEED;
       R = BASE_SPIN_SPEED;
@@ -188,7 +200,9 @@ void softApplyTargets(bool force) {
   if (activeCmd == CMD_FORWARD || activeCmd == CMD_REVERSE) {
     step = 10;
   } else if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT) {
-    step = 12;
+    step = 10;
+  } else if (activeCmd == CMD_HARD_LEFT || activeCmd == CMD_HARD_RIGHT) {
+    step = 14;
   } else if (activeCmd == CMD_SPIN) {
     step = 14;
   }
@@ -235,7 +249,8 @@ void setActiveCommand(char cmd, bool force) {
   emergencyHold = false;
   if (force && (activeCmd == CMD_STOP || activeCmd == CMD_BRAKE) &&
       (cmd == CMD_FORWARD || cmd == CMD_REVERSE || cmd == CMD_LEFT ||
-       cmd == CMD_RIGHT || cmd == CMD_SPIN)) {
+       cmd == CMD_RIGHT || cmd == CMD_HARD_LEFT || cmd == CMD_HARD_RIGHT ||
+       cmd == CMD_SPIN)) {
     clearMotorFaults();
     Serial.println(F("cleared OCP before move"));
   }
@@ -251,6 +266,7 @@ void setActiveCommand(char cmd, bool force) {
 
 bool isValidCmd(char c) {
   return c == CMD_FORWARD || c == CMD_REVERSE || c == CMD_LEFT || c == CMD_RIGHT ||
+         c == CMD_HARD_LEFT || c == CMD_HARD_RIGHT ||
          c == CMD_SPIN || c == CMD_STOP || c == CMD_BRAKE;
 }
 
@@ -389,7 +405,7 @@ void setup() {
   requestedCmd = CMD_STOP;
   lastCmdTime = millis();
 
-  Serial.print(F("命令 F/B/L/R/Z/S/X｜O:正前mm｜AVOID "));
+  Serial.print(F("命令 F/B/L/R/A/D/Z/S/X｜O:正前mm｜AVOID "));
   Serial.print(AVOID_MM);
   Serial.print(F("｜offset "));
   Serial.print(TOF_OFFSET_MM);
@@ -427,7 +443,8 @@ void loop() {
   }
 
   if (activeCmd == CMD_FORWARD || activeCmd == CMD_REVERSE || activeCmd == CMD_LEFT ||
-      activeCmd == CMD_RIGHT || activeCmd == CMD_SPIN) {
+      activeCmd == CMD_RIGHT || activeCmd == CMD_HARD_LEFT || activeCmd == CMD_HARD_RIGHT ||
+      activeCmd == CMD_SPIN) {
     if (millis() - lastApplyTime >= CMD_REFRESH_MS) {
       softApplyTargets(true);
     }
