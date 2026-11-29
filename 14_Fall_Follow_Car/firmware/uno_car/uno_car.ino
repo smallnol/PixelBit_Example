@@ -35,11 +35,15 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -22;
 
-// 前進要「慢慢跟」；轉向差速要夠大才轉得動（58/46 差太小＝螢幕顯示右轉但車不動）
-const int BASE_FORWARD_SPEED = 55;  // 緩速直線跟隨（舊 85 太暴衝）
-const int BASE_TURN_SPEED = 72;     // L/R 外側
-const int BASE_TURN_INNER = 18;     // L/R 內側（差約 54 → 能克服靜摩擦）
-const int BASE_SPIN_SPEED = 48;     // Z 出畫搜尋（中等）
+// 前進要慢、要直；實機常「左強右弱」→ 前進會先偏左再衝
+const int BASE_FORWARD_SPEED = 40;  // 再降（舊 55/85 仍偏衝）
+// 直行左右微調（負＝該側減速）。偏左就讓左更負／右更正，燒錄後路測微調
+const int FWD_ADD_L = -10;
+const int FWD_ADD_R = 12;
+const int BASE_TURN_SPEED = 78;      // 外側
+const int BASE_TURN_INNER = 10;      // 左轉內側（同向慢轉）
+const int BASE_TURN_INNER_REV = -42; // 右轉內側反轉（差速不夠時右轉才轉得動）
+const int BASE_SPIN_SPEED = 45;
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 
 BMP73T104 myM1(2, DCMotor); // 左後
@@ -47,10 +51,11 @@ BMP73T104 myM2(2, DCMotor); // 右後
 BMP73T104 myM3(2, DCMotor); // 右前
 BMP73T104 myM4(2, DCMotor); // 左前
 
-const float TRIM_M1 = 1.08;
-const float TRIM_M2 = 1.08;
-const float TRIM_M3 = 1.08;
-const float TRIM_M4 = 1.08;
+// 左輪略減、右輪略加，輔助直線（仍偏左就再降 TRIM_M1/M4）
+const float TRIM_M1 = 0.95;
+const float TRIM_M2 = 1.12;
+const float TRIM_M3 = 1.12;
+const float TRIM_M4 = 0.95;
 const int DIR_M1 = 1;
 const int DIR_M2 = 1;
 const int DIR_M3 = 1;
@@ -127,17 +132,19 @@ void emergencyBrake() {
 void cmdToTargets(char cmd, int &L, int &R) {
   switch (cmd) {
     case CMD_FORWARD:
-      L = BASE_FORWARD_SPEED;
-      R = BASE_FORWARD_SPEED;
+      // 左右分開加 trim，避免「指令 F 卻先小左轉」
+      L = constrain(BASE_FORWARD_SPEED + FWD_ADD_L, -100, 100);
+      R = constrain(BASE_FORWARD_SPEED + FWD_ADD_R, -100, 100);
       break;
-    // L/R：差速緩轉（跟隨修方位）；大力原地轉留給 Z
     case CMD_LEFT:
+      // 左轉：右輪快（手動左轉正常，維持差速）
       L = BASE_TURN_INNER;
       R = BASE_TURN_SPEED;
       break;
     case CMD_RIGHT:
+      // 右轉：左輪快 + 右輪反轉（純差速時常「有訊號但轉不動」）
       L = BASE_TURN_SPEED;
-      R = BASE_TURN_INNER;
+      R = BASE_TURN_INNER_REV;
       break;
     case CMD_SPIN:
       L = -BASE_SPIN_SPEED;
@@ -163,24 +170,39 @@ void softApplyTargets(bool force) {
   if (!force && (now - lastRampTime < SOFT_RAMP_MS)) return;
   lastRampTime = now;
 
-  // 前進爬坡慢一點＝慢慢動；轉向要快點爬到目標轉速，否則螢幕在轉、輪子還在爬
-  int step = 10;
+  // 前進更慢爬升；右轉含反轉要快點到位
+  int stepL = 10;
+  int stepR = 10;
   if (activeCmd == CMD_FORWARD) {
-    step = 8;
-  } else if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT) {
-    step = 22;
+    // 右側先爬一點，減輕起步左偏
+    stepL = 5;
+    stepR = 7;
+  } else if (activeCmd == CMD_RIGHT) {
+    stepL = 24;
+    stepR = 28;
+  } else if (activeCmd == CMD_LEFT) {
+    stepL = 22;
+    stepR = 22;
   } else if (activeCmd == CMD_SPIN) {
-    step = 20;
+    stepL = 20;
+    stepR = 20;
   }
-  if ((curLeft > 0 && tgtLeft < 0) || (curLeft < 0 && tgtLeft > 0)) {
-    tgtLeft = 0;
+  // 反轉時允許直接過零（否則右轉內輪卡在 0 很久）
+  bool bypassZeroL = (activeCmd == CMD_RIGHT || activeCmd == CMD_SPIN);
+  bool bypassZeroR = (activeCmd == CMD_RIGHT || activeCmd == CMD_SPIN);
+  if (!bypassZeroL) {
+    if ((curLeft > 0 && tgtLeft < 0) || (curLeft < 0 && tgtLeft > 0)) {
+      tgtLeft = 0;
+    }
   }
-  if ((curRight > 0 && tgtRight < 0) || (curRight < 0 && tgtRight > 0)) {
-    tgtRight = 0;
+  if (!bypassZeroR) {
+    if ((curRight > 0 && tgtRight < 0) || (curRight < 0 && tgtRight > 0)) {
+      tgtRight = 0;
+    }
   }
 
-  int nL = stepToward(curLeft, tgtLeft, step);
-  int nR = stepToward(curRight, tgtRight, step);
+  int nL = stepToward(curLeft, tgtLeft, stepL);
+  int nR = stepToward(curRight, tgtRight, stepR);
   if (nL == curLeft && nR == curRight && !force) return;
 
   setLeftMotors(nL);
