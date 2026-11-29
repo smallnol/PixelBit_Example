@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-slow-f-strong-turn'
+APP_VERSION = 'fall-follow-2026-11-29-reid-fix'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -62,15 +62,18 @@ MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 START_DIST = float(os.getenv('START_DIST', '2.0'))
 STOP_DIST = float(os.getenv('STOP_DIST', '1.8'))
 # ===== 置中優先（距離再遠也先轉到畫面中央，再 UWB 前進）=====
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.16'))  # 偏出此值開始轉
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.08'))  # 回到此內才算置中→可前進
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.20'))  # 偏出才轉（避免微偏就左轉丟目標）
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.10'))
+# 距離夠遠且大致置中 → 允許前進（減少「>2m 先左轉」）
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.28'))
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-# continuous=持續柔和轉（建議）；pulse=短轉+停看
 TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
 TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.35'))
 TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.15'))
 STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.18'))
-# 腳／膝優先瞄準（只拍到腳也能跟）
+# 開啟跟隨後先穩定再動，避免一開跟隨就猛轉
+FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
+# 有肩／髖用上身瞄準；只有腳入鏡才用腳
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
 KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
 YOLO_CONF = float(os.getenv('YOLO_CONF', '0.35'))
@@ -84,10 +87,18 @@ YOLO_IMGSZ = int(os.getenv('YOLO_IMGSZ', '320'))
 STOP_FOLLOW_ON_FALL = os.getenv('STOP_FOLLOW_ON_FALL', '1').strip() not in {'0', 'false', 'False'}
 ENABLE_GESTURE_LOCK = os.getenv('ENABLE_GESTURE_LOCK', '1').strip() not in {'0', 'false', 'False'}
 GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '2.0'))
-HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.60'))
-HSV_REID_SEARCH = float(os.getenv('HSV_REID_SEARCH', '0.72'))
-HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.45'))
-# 出畫：短暫寬限後直接自轉找人
+# HSV：正常更新門檻／遺失重認門檻（舊版遺失時反而用 0.72 更嚴 → 紫色也認不回）
+HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.55'))
+HSV_REID_REACQUIRE = float(os.getenv('HSV_REID_REACQUIRE', '0.38'))
+HSV_REID_MARGIN = float(os.getenv('HSV_REID_MARGIN', '0.06'))
+HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.40'))
+# 相容舊 .env 名稱（若仍寫 HSV_REID_SEARCH 則當重認門檻用）
+_hsv_search_legacy = os.getenv('HSV_REID_SEARCH', '').strip()
+if _hsv_search_legacy:
+  try:
+    HSV_REID_REACQUIRE = float(_hsv_search_legacy)
+  except ValueError:
+    pass
 LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.45'))
 SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '0.8'))
 LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '1').strip() not in {'0', 'false', 'False'}
@@ -152,6 +163,8 @@ turn_pulse_phase = 'burst'  # 'burst' | 'settle'
 turn_pulse_until = 0.0
 turn_pulse_dir: str | None = None
 aim_mode_note = 'body'
+follow_engage_at: float | None = None
+locked_target_hist_upper: np.ndarray | None = None
 
 print('正在載入 YOLO-pose...')
 model = YOLO('yolov8n-pose.pt')
@@ -498,22 +511,39 @@ def aim_cx_and_mode(
     frame_w: float,
     frame_h: float,
 ) -> tuple[float, str]:
-  """瞄準點：腳踝 → 膝蓋 → 髖 → 框（下半身優先，只拍到腳也能跟）。"""
+  """瞄準點：有上身用肩／髖（較穩）；只有腳入鏡才用腳踝／膝。"""
+  del frame_w
   x1, y1, x2, y2 = bbox
-  if AIM_FEET and kpts is not None:
+  if kpts is not None:
+    # 全身可見：肩 → 髖（避免腳偏一側造成「永遠微左就左轉」）
     for idxs, label in (
-        ((15, 16), 'feet'),
-        ((13, 14), 'knees'),
+        ((5, 6), 'shoulders'),
         ((11, 12), 'hips'),
     ):
       mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
       if mx is not None:
         return mx, label
-  # 框偏畫面下方 → 當腿／腳局部框
+    if AIM_FEET:
+      for idxs, label in (
+          ((15, 16), 'feet'),
+          ((13, 14), 'knees'),
+      ):
+        mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
+        if mx is not None:
+          return mx, label
   if y1 > frame_h * 0.28:
     return (x1 + x2) / 2.0, 'legs-box'
-  # 全身：用框下方 70% 處水平中心，比頭／肩更穩
   return (x1 + x2) / 2.0, 'body'
+
+
+def clothing_hist(person: dict) -> np.ndarray | None:
+  """衣物特徵優先上半身（紫衣等）；沒有才用下半身。"""
+  up = person.get('hist_upper')
+  if up is not None:
+    return up
+  if person.get('hist') is not None:
+    return person['hist']
+  return person.get('hist_lower')
 
 
 def offset_from_cx(cx: float, frame_w: float) -> float:
@@ -553,8 +583,9 @@ def extract_tracks(result, frame: np.ndarray) -> list[dict]:
             'aim_mode': aim_mode,
             'conf': conf,
             'kpts': kpts,
-            'hist': up if up is not None else low,
+            'hist_upper': up,
             'hist_lower': low,
+            'hist': up if up is not None else low,
         }
     )
   return people
@@ -573,10 +604,19 @@ def hand_raised(kpts) -> bool:
   return False
 
 
+def _set_lock_template(person: dict) -> None:
+  global locked_target_hist, locked_target_hist_upper
+  ch = clothing_hist(person)
+  locked_target_hist = ch
+  locked_target_hist_upper = person.get('hist_upper')
+
+
 def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict | None, str]:
   """處理鎖定／手勢／HSV 重連。回傳 (target_person, lock_note)。"""
   global locked_target_id, locked_target_hist, lock_request_center, gesture_raise_since
+  global search_exhausted, locked_target_hist_upper
 
+  del frame
   note = 'unlocked'
   now = time.time()
 
@@ -587,9 +627,9 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
       best = min(people, key=lambda p: abs(p['offset']))
       if best['track_id'] is not None:
         locked_target_id = best['track_id']
-        locked_target_hist = best['hist']
+        _set_lock_template(best)
         note = f'locked center id={locked_target_id}'
-        print(f'🎯 鎖定中央目標 ID={locked_target_id}', flush=True)
+        print(f'🎯 鎖定中央目標 ID={locked_target_id}（已存衣物 HSV）', flush=True)
       else:
         note = 'lock failed: no track id'
     else:
@@ -607,9 +647,9 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         gesture_raise_since.setdefault(tid, now)
         if now - gesture_raise_since[tid] >= GESTURE_LOCK_SECONDS:
           locked_target_id = tid
-          locked_target_hist = p['hist']
+          _set_lock_template(p)
           note = f'gesture lock id={tid}'
-          print(f'✋ 手勢鎖定目標 ID={tid}', flush=True)
+          print(f'✋ 手勢鎖定目標 ID={tid}（已存衣物 HSV）', flush=True)
           gesture_raise_since.clear()
           break
       else:
@@ -630,19 +670,20 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
 
   if id_hit is not None:
     if locked_target_hist is None:
-      if id_hit['hist'] is not None:
-        locked_target_hist = id_hit['hist']
+      _set_lock_template(id_hit)
       return id_hit, f'locked id={locked_target_id}'
 
-    sim = hist_similarity(locked_target_hist, id_hit['hist'])
+    sim = max(
+        hist_similarity(locked_target_hist, clothing_hist(id_hit)),
+        hist_similarity(locked_target_hist_upper, id_hit.get('hist_upper')),
+        hist_similarity(locked_target_hist, id_hit.get('hist_lower')),
+    )
     if sim < 0:
-      # 缺直方圖：暫信 ID，但不更新外觀
       return id_hit, f'locked id={locked_target_id} (no hist)'
 
     if sim >= HSV_ID_VERIFY:
-      # 外觀一致才更新模板，避免被路人污染
-      if id_hit['hist'] is not None and sim >= HSV_REID_THRESHOLD:
-        locked_target_hist = id_hit['hist']
+      if clothing_hist(id_hit) is not None and sim >= HSV_REID_THRESHOLD:
+        _set_lock_template(id_hit)
       return id_hit, f'locked id={locked_target_id}'
 
     print(
@@ -650,30 +691,40 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         f'(sim={sim:.2f} < {HSV_ID_VERIFY:.2f}) → 疑似對調，改 HSV 搜尋',
         flush=True,
     )
-    # 不 return：落入下方 Re-ID（也不用錯人更新 hist）
 
-  # ID 消失或外觀不符 → HSV 重連（搜尋中門檻較嚴；腳局部可用下半身 hist）
+  # ID 消失／換號 → 用衣物 HSV 重認（遺失時門檻放寬；手動轉回人時較易找回）
   if locked_target_hist is not None and people:
-    thr = HSV_REID_SEARCH if target_lost_since is not None else HSV_REID_THRESHOLD
-    scored = []
+    lost = target_lost_since is not None
+    thr = HSV_REID_REACQUIRE if lost else HSV_REID_THRESHOLD
+    scored: list[tuple[float, float, dict]] = []
     for p in people:
       if p['track_id'] is None:
         continue
-      sim = hist_similarity(locked_target_hist, p['hist'])
-      sim_lo = hist_similarity(locked_target_hist, p.get('hist_lower'))
-      sim = max(sim, sim_lo)
-      if sim >= thr:
-        scored.append((sim, p))
+      sim = max(
+          hist_similarity(locked_target_hist, clothing_hist(p)),
+          hist_similarity(locked_target_hist_upper, p.get('hist_upper')),
+          hist_similarity(locked_target_hist, p.get('hist_lower')),
+      )
+      if sim < thr:
+        continue
+      # 遺失重認：相似度 + 偏中央加分（你手動把車轉正時較容易對上）
+      center_bonus = (1.0 - min(1.0, abs(float(p['offset'])))) * (0.25 if lost else 0.0)
+      scored.append((sim + center_bonus, sim, p))
     if scored:
       scored.sort(key=lambda x: x[0], reverse=True)
-      best_sim, best_p = scored[0]
+      best_score, best_sim, best_p = scored[0]
+      if len(scored) > 1 and (best_score - scored[1][0]) < HSV_REID_MARGIN and not lost:
+        return None, f'locked id={locked_target_id} LOST (ambiguous reid)'
       old = locked_target_id
       locked_target_id = best_p['track_id']
-      if best_p['hist'] is not None:
-        locked_target_hist = best_p['hist']
+      search_exhausted = False
+      if lost or clothing_hist(best_p) is not None:
+        # 重認成功可輕觸模板；遺失重認不覆蓋太狠——僅在上半身可用時更新
+        if best_p.get('hist_upper') is not None and best_sim >= HSV_REID_THRESHOLD:
+          _set_lock_template(best_p)
       print(
-          f'🔁 HSV Re-ID: {old} → {locked_target_id} '
-          f'(sim={best_sim:.2f}, thr={thr:.2f})',
+          f'🔁 HSV 衣物重認: {old} → {locked_target_id} '
+          f'(sim={best_sim:.2f}, thr={thr:.2f}, lost={lost})',
           flush=True,
       )
       return best_p, f're-id {old}->{locked_target_id}'
@@ -858,6 +909,7 @@ def decide_command(
 ) -> tuple[str, str, bool]:
   global last_seen_offset, target_lost_since, search_spin_since
   global search_exhausted, stuck_forward_since, stuck_dist_ref, follow_recovery_note
+  global follow_engage_at
 
   if now is None:
     now = time.time()
@@ -876,6 +928,7 @@ def decide_command(
     search_exhausted = False
     stuck_forward_since = None
     follow_recovery_note = ''
+    follow_engage_at = None
     _reset_steer_pulse()
     return 'S', 'follow OFF (preview)', False
 
@@ -885,34 +938,49 @@ def decide_command(
 
   dist_ok = distance is not None and dist_age <= UWB_STALE_SECONDS
 
+  # 開啟跟隨後短暫穩定：避免一按跟隨就轉／自轉把人轉丟
+  if follow_engage_at is not None and (now - follow_engage_at) < FOLLOW_SETTLE_SECONDS:
+    settle_left = FOLLOW_SETTLE_SECONDS - (now - follow_engage_at)
+    if has_person and abs(offset) >= 0.45:
+      # 人已在很邊緣才允許開始修方位
+      pass
+    else:
+      return 'S', f'follow settle {settle_left:.1f}s (hold)', False
+
   # 鎖定中但畫面丟目標 → 復原流程（非立刻 Z）
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
     return _recover_when_target_lost(now)
 
-  # 重新看到指定人：清搜尋狀態；優先置中，未置中不做直線跟隨
+  # 重新看到指定人：清搜尋狀態
   last_seen_offset = float(offset)
   target_lost_since = None
   search_spin_since = None
   search_exhausted = False
   follow_recovery_note = ''
 
-  turn_cmd, turn_note = _center_first_turn(offset, now)
-  if turn_cmd is not None:
-    cmd, status, nxt = turn_cmd, turn_note, False
-  elif not dist_ok:
-    cmd, status, nxt = 'S', 'centered but UWB stale -> stop', False
+  # 距離夠遠且大致在中央帶 → 直接緩速前進（減少「>2m 先左轉」）
+  roughly_centered = abs(offset) <= max(FORWARD_OFFSET_MAX, CENTER_DEADZONE)
+  if roughly_centered and dist_ok and distance is not None and distance >= START_DIST:
+    _reset_steer_pulse()
+    cmd, status, nxt = 'F', f'near-center dist {distance:.2f}m -> forward', True
   else:
-    assert distance is not None
-    if distance >= START_DIST:
-      cmd, status, nxt = 'F', f'centered dist {distance:.2f}m -> forward', True
-    elif distance < STOP_DIST:
-      cmd, status, nxt = 'S', f'centered dist {distance:.2f}m -> stop', False
-    elif prev_forward:
-      cmd, status, nxt = 'F', f'centered band {distance:.2f}m -> keep F', True
+    turn_cmd, turn_note = _center_first_turn(offset, now)
+    if turn_cmd is not None:
+      cmd, status, nxt = turn_cmd, turn_note, False
+    elif not dist_ok:
+      cmd, status, nxt = 'S', 'centered but UWB stale -> stop', False
     else:
-      cmd, status, nxt = 'S', f'centered band {distance:.2f}m -> keep S', False
+      assert distance is not None
+      if distance >= START_DIST:
+        cmd, status, nxt = 'F', f'centered dist {distance:.2f}m -> forward', True
+      elif distance < STOP_DIST:
+        cmd, status, nxt = 'S', f'centered dist {distance:.2f}m -> stop', False
+      elif prev_forward:
+        cmd, status, nxt = 'F', f'centered band {distance:.2f}m -> keep F', True
+      else:
+        cmd, status, nxt = 'S', f'centered band {distance:.2f}m -> keep S', False
 
   # 正前 ToF：前進過近則停
   guarded, gnote = _apply_front_tof_guard(cmd, tof_mm, tof_age)
@@ -923,7 +991,6 @@ def decide_command(
   if cmd != 'F':
     nxt = False if cmd in {'S', 'X', 'Z'} else prev_forward
 
-  # 情境5：前進卡住推估（單顆無側向）
   stuck_cmd, snote = _stuck_recover(cmd, distance, dist_ok, now)
   if snote:
     status = f'{status} | {snote}'
@@ -1742,22 +1809,32 @@ def media_files(subpath: str):
 
 @app.route('/start_follow')
 def start_follow():
-  global is_following
+  global is_following, follow_engage_at, search_exhausted
+  global target_lost_since, search_spin_since
   with state_lock:
     is_following = True
-  for _ in range(5):
-    motor.send('Z', force=True)
-    time.sleep(0.05)
-  print(f'▶️ 開啟跟隨｜via_uwb={MOTOR_VIA_UWB}', flush=True)
+    follow_engage_at = time.time()
+    search_exhausted = False
+    target_lost_since = None
+    search_spin_since = None
+  _reset_steer_pulse()
+  # 開啟跟隨先停穩，不要再送測試自轉 Z（舊版會一開跟隨就左轉丟目標）
+  motor.send('S', force=True)
+  print(
+      f'▶️ 開啟跟隨｜settle={FOLLOW_SETTLE_SECONDS:.1f}s｜via_uwb={MOTOR_VIA_UWB}',
+      flush=True,
+  )
   return jsonify({'ok': True, 'following': True})
 
 
 @app.route('/stop_follow')
 def stop_follow():
-  global is_following, manual_cmd
+  global is_following, manual_cmd, follow_engage_at
   with state_lock:
     is_following = False
     manual_cmd = None
+    follow_engage_at = None
+  _reset_steer_pulse()
   motor.send('S', force=True)
   print('⏹️ 停止跟隨', flush=True)
   return jsonify({'ok': True, 'following': False})
@@ -1795,12 +1872,13 @@ def api_lock_center():
 
 @app.route('/api/unlock_target', methods=['POST', 'GET'])
 def api_unlock_target():
-  global locked_target_id, locked_target_hist, gesture_raise_since
+  global locked_target_id, locked_target_hist, locked_target_hist_upper, gesture_raise_since
   global target_lost_since, search_spin_since, search_exhausted
   global stuck_forward_since, stuck_dist_ref, follow_recovery_note
   with state_lock:
     locked_target_id = None
     locked_target_hist = None
+    locked_target_hist_upper = None
     gesture_raise_since.clear()
     target_lost_since = None
     search_spin_since = None
@@ -1808,6 +1886,7 @@ def api_unlock_target():
     stuck_forward_since = None
     stuck_dist_ref = None
     follow_recovery_note = ''
+  _reset_steer_pulse()
   print('🔓 已解除目標鎖定', flush=True)
   return jsonify({'ok': True, 'locked_target_id': None})
 
