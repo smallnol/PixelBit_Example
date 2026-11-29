@@ -35,11 +35,11 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -22;
 
-// 前進維持；L/R 小幅度差速持續轉（Pi continuous 置中，避免暴衝）
-const int BASE_FORWARD_SPEED = 85;
-const int BASE_TURN_SPEED = 58;   // L/R 外側（小幅度）
-const int BASE_TURN_INNER = 46;   // L/R 內側（差約 12 → 緩轉）
-const int BASE_SPIN_SPEED = 52;   // Z 出畫搜尋自轉
+// 前進要「慢慢跟」；轉向差速要夠大才轉得動（58/46 差太小＝螢幕顯示右轉但車不動）
+const int BASE_FORWARD_SPEED = 55;  // 緩速直線跟隨（舊 85 太暴衝）
+const int BASE_TURN_SPEED = 72;     // L/R 外側
+const int BASE_TURN_INNER = 18;     // L/R 內側（差約 54 → 能克服靜摩擦）
+const int BASE_SPIN_SPEED = 48;     // Z 出畫搜尋（中等）
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 
 BMP73T104 myM1(2, DCMotor); // 左後
@@ -163,11 +163,14 @@ void softApplyTargets(bool force) {
   if (!force && (now - lastRampTime < SOFT_RAMP_MS)) return;
   lastRampTime = now;
 
-  int step = 18;
-  if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT) {
-    step = 16;  // 跟隨微調別太衝
+  // 前進爬坡慢一點＝慢慢動；轉向要快點爬到目標轉速，否則螢幕在轉、輪子還在爬
+  int step = 10;
+  if (activeCmd == CMD_FORWARD) {
+    step = 8;
+  } else if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT) {
+    step = 22;
   } else if (activeCmd == CMD_SPIN) {
-    step = 24;  // 搜尋自轉仍要爬得上
+    step = 20;
   }
   if ((curLeft > 0 && tgtLeft < 0) || (curLeft < 0 && tgtLeft > 0)) {
     tgtLeft = 0;
