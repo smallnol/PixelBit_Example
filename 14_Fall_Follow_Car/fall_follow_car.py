@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-speed70-reverse'
+APP_VERSION = 'fall-follow-2026-11-29-manual-spin'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -1649,7 +1649,7 @@ INDEX_HTML = """
             <button id="btnL" class="accent" onmousedown="hold('L')" onmouseup="releaseHold()" ontouchstart="hold('L')" ontouchend="releaseHold()">左轉</button>
             <button id="btnS" class="ghost" onclick="tap('S')">停止</button>
             <button id="btnR" class="accent" onmousedown="hold('R')" onmouseup="releaseHold()" ontouchstart="hold('R')" ontouchend="releaseHold()">右轉</button>
-            <span class="spacer"></span>
+            <button id="btnZ" class="accent" onmousedown="hold('Z')" onmouseup="releaseHold()" ontouchstart="hold('Z')" ontouchend="releaseHold()">自轉</button>
             <button id="btnB" class="ghost" onmousedown="hold('B')" onmouseup="releaseHold()" ontouchstart="hold('B')" ontouchend="releaseHold()">倒退</button>
             <span class="spacer"></span>
             <button class="off" onclick="tap('X')">緊急煞停</button>
@@ -1693,7 +1693,7 @@ INDEX_HTML = """
   </main>
   <script>
     const AVOID = {{ avoid }};
-    const CMD_ZH = {F:'前進', B:'倒退', L:'左轉', R:'右轉', Z:'搜尋中', S:'停止', X:'緊急煞停'};
+    const CMD_ZH = {F:'前進', B:'倒退', L:'左轉', R:'右轉', Z:'自轉', S:'停止', X:'緊急煞停'};
     let holdTimer = null;
     let following = false;
 
@@ -1723,7 +1723,7 @@ INDEX_HTML = """
     }
     function setManualEnabled(on) {
       following = on;
-      ['btnF','btnB','btnL','btnR'].forEach(id => {
+      ['btnF','btnB','btnL','btnR','btnZ'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = on;
       });
