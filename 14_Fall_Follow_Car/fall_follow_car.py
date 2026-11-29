@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-center-first'
+APP_VERSION = 'fall-follow-2026-11-29-robot-steer'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -61,17 +61,22 @@ MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 # --- 跟隨參數 ---
 START_DIST = float(os.getenv('START_DIST', '2.0'))
 STOP_DIST = float(os.getenv('STOP_DIST', '1.8'))
-# 置中優先：|offset| 大於 ENTER 才轉向；回到 EXIT 內才允許 UWB 前進（滯回防過衝）
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.22'))
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.10'))
-# 1=畫面右為正；若鏡頭鏡像導致「永遠左轉」可設 OFFSET_SIGN=-1
-OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))
-# 轉向脈衝：短轉 → 停看畫面 → 再決定，避免連續 L/R 轉過頭丟目標
-TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.22'))
-TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.40'))
+# ===== 置中優先（距離再遠也先轉到畫面中央，再 UWB 前進）=====
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.16'))  # 偏出此值開始轉
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.08'))  # 回到此內才算置中→可前進
+OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
+# continuous=持續柔和轉（建議）；pulse=短轉+停看
+TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.35'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.15'))
+STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.18'))
+# 腳／膝優先瞄準（只拍到腳也能跟）
+AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
+KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
+YOLO_CONF = float(os.getenv('YOLO_CONF', '0.35'))
 UWB_STALE_SECONDS = float(os.getenv('UWB_STALE_SECONDS', '1.0'))
 TOF_STALE_SECONDS = float(os.getenv('TOF_STALE_SECONDS', '1.0'))
-CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.15'))
+CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.12'))
 CMD_HEARTBEAT_SECONDS = float(os.getenv('CMD_HEARTBEAT_SECONDS', '0.8'))
 FRAME_WIDTH = int(os.getenv('FRAME_WIDTH', str(fall.FRAME_WIDTH)))
 FRAME_HEIGHT = int(os.getenv('FRAME_HEIGHT', str(fall.FRAME_HEIGHT)))
@@ -80,13 +85,13 @@ STOP_FOLLOW_ON_FALL = os.getenv('STOP_FOLLOW_ON_FALL', '1').strip() not in {'0',
 ENABLE_GESTURE_LOCK = os.getenv('ENABLE_GESTURE_LOCK', '1').strip() not in {'0', 'false', 'False'}
 GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '2.0'))
 HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.60'))
-# 目標遺失搜尋中提高 Re-ID 門檻，降低誤跟路人
 HSV_REID_SEARCH = float(os.getenv('HSV_REID_SEARCH', '0.72'))
-# track_id 命中時仍做外觀驗證；低於此視為 ID 被對調（交叉／遮擋）
 HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.45'))
-LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '1.5'))
-SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '2.5'))
-Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '12.0'))
+# 出畫：短暫寬限後直接自轉找人
+LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.45'))
+SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '0.8'))
+LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '1').strip() not in {'0', 'false', 'False'}
+Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '15.0'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
 AVOID_MM = int(os.getenv('AVOID_MM', '250'))
@@ -140,11 +145,13 @@ search_exhausted = False
 stuck_forward_since: float | None = None
 stuck_dist_ref: float | None = None
 follow_recovery_note = ''
-# 置中滯回＋轉向脈衝（防連續轉向過衝）
+# 置中滯回／轉向狀態
 steer_latch: str | None = None  # 'L' | 'R' | None
+steer_latch_since = 0.0
 turn_pulse_phase = 'burst'  # 'burst' | 'settle'
 turn_pulse_until = 0.0
 turn_pulse_dir: str | None = None
+aim_mode_note = 'body'
 
 print('正在載入 YOLO-pose...')
 model = YOLO('yolov8n-pose.pt')
@@ -450,40 +457,104 @@ def upper_hsv_hist(frame: np.ndarray, bbox: tuple[int, int, int, int]) -> np.nda
   return hist
 
 
+def lower_hsv_hist(frame: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray | None:
+  """下半身／腳 ROI（只拍到腳時仍可做外觀輔助）。"""
+  x1, y1, x2, y2 = bbox
+  h = max(1, y2 - y1)
+  ly1 = y1 + h // 2
+  x1c, y1c = max(0, x1), max(0, ly1)
+  x2c, y2c = min(frame.shape[1], x2), min(frame.shape[0], y2)
+  if x2c <= x1c or y2c <= y1c:
+    return None
+  roi = frame[y1c:y2c, x1c:x2c]
+  if roi.size < 40:
+    return None
+  hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+  hist = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
+  cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+  return hist
+
+
 def hist_similarity(a: np.ndarray | None, b: np.ndarray | None) -> float:
   if a is None or b is None:
     return -1.0
   return float(cv2.compareHist(a, b, cv2.HISTCMP_CORREL))
 
 
+def _mean_kp_x(kpts, idxs: tuple[int, ...], min_conf: float) -> float | None:
+  xs: list[float] = []
+  for i in idxs:
+    pt = fall._kp_xy(kpts, i, min_conf=min_conf)
+    if pt is not None:
+      xs.append(pt[0])
+  if not xs:
+    return None
+  return sum(xs) / len(xs)
+
+
+def aim_cx_and_mode(
+    kpts,
+    bbox: tuple[int, int, int, int],
+    frame_w: float,
+    frame_h: float,
+) -> tuple[float, str]:
+  """瞄準點：腳踝 → 膝蓋 → 髖 → 框（下半身優先，只拍到腳也能跟）。"""
+  x1, y1, x2, y2 = bbox
+  if AIM_FEET and kpts is not None:
+    for idxs, label in (
+        ((15, 16), 'feet'),
+        ((13, 14), 'knees'),
+        ((11, 12), 'hips'),
+    ):
+      mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
+      if mx is not None:
+        return mx, label
+  # 框偏畫面下方 → 當腿／腳局部框
+  if y1 > frame_h * 0.28:
+    return (x1 + x2) / 2.0, 'legs-box'
+  # 全身：用框下方 70% 處水平中心，比頭／肩更穩
+  return (x1 + x2) / 2.0, 'body'
+
+
+def offset_from_cx(cx: float, frame_w: float) -> float:
+  return (cx / max(frame_w, 1.0)) * 2.0 - 1.0
+
+
 def extract_tracks(result, frame: np.ndarray) -> list[dict]:
-  """解析 YOLO track 結果為人物列表。"""
+  """解析 YOLO track 結果為人物列表（含腳優先 offset）。"""
   people: list[dict] = []
   if result.boxes is None or len(result.boxes) == 0:
     return people
   boxes = result.boxes
   n = len(boxes)
   ids = boxes.id
+  fw = float(frame.shape[1])
+  fh = float(frame.shape[0])
   for i in range(n):
     xyxy = boxes.xyxy[i].tolist()
     x1, y1, x2, y2 = [int(v) for v in xyxy]
-    cx = (x1 + x2) / 2.0
-    offset = (cx / max(float(FRAME_WIDTH), 1.0)) * 2.0 - 1.0
     tid = int(ids[i].item()) if ids is not None else None
     conf = float(boxes.conf[i].item()) if boxes.conf is not None else 0.0
     kpts = None
     if result.keypoints is not None and i < len(result.keypoints.data):
       kpts = result.keypoints.data[i]
     bbox = (x1, y1, x2, y2)
+    cx, aim_mode = aim_cx_and_mode(kpts, bbox, fw, fh)
+    offset = offset_from_cx(cx, fw)
+    up = upper_hsv_hist(frame, bbox)
+    low = lower_hsv_hist(frame, bbox)
     people.append(
         {
             'index': i,
             'track_id': tid,
             'bbox': bbox,
             'offset': offset,
+            'aim_cx': cx,
+            'aim_mode': aim_mode,
             'conf': conf,
             'kpts': kpts,
-            'hist': upper_hsv_hist(frame, bbox),
+            'hist': up if up is not None else low,
+            'hist_lower': low,
         }
     )
   return people
@@ -581,7 +652,7 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
     )
     # 不 return：落入下方 Re-ID（也不用錯人更新 hist）
 
-  # ID 消失或外觀不符 → HSV 重連（搜尋中門檻較嚴）
+  # ID 消失或外觀不符 → HSV 重連（搜尋中門檻較嚴；腳局部可用下半身 hist）
   if locked_target_hist is not None and people:
     thr = HSV_REID_SEARCH if target_lost_since is not None else HSV_REID_THRESHOLD
     scored = []
@@ -589,6 +660,8 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
       if p['track_id'] is None:
         continue
       sim = hist_similarity(locked_target_hist, p['hist'])
+      sim_lo = hist_similarity(locked_target_hist, p.get('hist_lower'))
+      sim = max(sim, sim_lo)
       if sim >= thr:
         scored.append((sim, p))
     if scored:
@@ -622,43 +695,48 @@ def _apply_front_tof_guard(cmd: str, tof_mm: int, tof_age: float) -> tuple[str, 
 
 
 def _reset_steer_pulse() -> None:
-  global steer_latch, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
+  global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
   steer_latch = None
+  steer_latch_since = 0.0
   turn_pulse_phase = 'burst'
   turn_pulse_until = 0.0
   turn_pulse_dir = None
 
 
 def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
-  """人還在畫面：先轉向置中，未置中絕不前進。
-
-  滯回：偏出 CENTER_DEADZONE 才開始轉，回到 CENTER_EXIT 內才結束轉向。
-  脈衝：短轉 + 停看，降低過衝把人轉出畫面。
-  """
-  global steer_latch, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
+  """人在畫面：依位置持續柔和轉向至中央；未置中絕不前進（與距離無關）。"""
+  global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
 
   enter = max(CENTER_DEADZONE, CENTER_EXIT + 0.02)
   exit_dz = min(CENTER_EXIT, enter - 0.02)
 
   if steer_latch == 'L':
-    if offset >= -exit_dz:
+    held = now - steer_latch_since
+    if offset >= -exit_dz and held >= STEER_MIN_HOLD_SECONDS:
       _reset_steer_pulse()
-      return None, 'centered (exit L hysteresis)'
+      return None, f'centered via {aim_mode_note}'
     need = 'L'
   elif steer_latch == 'R':
-    if offset <= exit_dz:
+    held = now - steer_latch_since
+    if offset <= exit_dz and held >= STEER_MIN_HOLD_SECONDS:
       _reset_steer_pulse()
-      return None, 'centered (exit R hysteresis)'
+      return None, f'centered via {aim_mode_note}'
     need = 'R'
   else:
     if offset < -enter:
       steer_latch = 'L'
+      steer_latch_since = now
       need = 'L'
     elif offset > enter:
       steer_latch = 'R'
+      steer_latch_since = now
       need = 'R'
     else:
-      return None, 'already centered'
+      return None, f'already centered ({aim_mode_note})'
+
+  # 預設 continuous：未置中就持續 L/R（靠 UNO 小差速防暴衝）
+  if TURN_MODE != 'pulse':
+    return need, f'center-first {need} cont aim={aim_mode_note} off={offset:+.2f}'
 
   if turn_pulse_dir != need:
     turn_pulse_dir = need
@@ -674,13 +752,12 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
       turn_pulse_until = now + TURN_BURST_SECONDS
 
   if turn_pulse_phase == 'settle':
-    return 'S', f'center-first settle after {need} (offset={offset:+.2f})'
-  return need, f'center-first {need} (offset={offset:+.2f})'
+    return 'S', f'center-first settle after {need} off={offset:+.2f}'
+  return need, f'center-first {need} pulse aim={aim_mode_note} off={offset:+.2f}'
 
 
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """目標短暫消失／轉角／遮擋：寬限 → 依最後方位搜 → 自轉 → 逾時停止。
-  （僅正前 VL53；搜尋 L/R/Z 不做側／後覆寫）"""
+  """出畫：短寬限 →（可選）依最後方位帶一下 → 直接自轉找人。"""
   global target_lost_since, search_spin_since, search_exhausted, follow_recovery_note
 
   _reset_steer_pulse()
@@ -695,24 +772,27 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
 
   lost_for = now - target_lost_since
 
-  # 情境7：寬限內先停，給 YOLO／Re-ID 機會
   if lost_for < LOST_GRACE_SECONDS:
     follow_recovery_note = f'lost grace {lost_for:.1f}s hold'
     return 'S', follow_recovery_note, False
 
-  # 情境3／4：明顯偏左／右才往該側找；微偏不瞎轉 L（避免「永遠左轉」）
-  bias_for = lost_for - LOST_GRACE_SECONDS
-  if bias_for < SEARCH_BIAS_SECONDS:
-    if last_seen_offset < -0.15:
+  # 直接自轉找人（機器人搜尋）；可先極短依最後方位帶一下
+  if not LOST_SPIN_DIRECT and lost_for - LOST_GRACE_SECONDS < SEARCH_BIAS_SECONDS:
+    if last_seen_offset < -0.12:
       follow_recovery_note = 'search bias L (last offset)'
       return 'L', follow_recovery_note, False
-    if last_seen_offset > 0.15:
+    if last_seen_offset > 0.12:
       follow_recovery_note = 'search bias R (last offset)'
       return 'R', follow_recovery_note, False
-    follow_recovery_note = 'lost near-center: hold before spin'
-    return 'S', follow_recovery_note, False
 
-  # 全域自轉；逾時停止（無 AOA；單顆無後方防護）
+  if LOST_SPIN_DIRECT and lost_for - LOST_GRACE_SECONDS < SEARCH_BIAS_SECONDS:
+    if last_seen_offset < -0.20:
+      follow_recovery_note = 'pre-spin bias L'
+      return 'L', follow_recovery_note, False
+    if last_seen_offset > 0.20:
+      follow_recovery_note = 'pre-spin bias R'
+      return 'R', follow_recovery_note, False
+
   if search_spin_since is None:
     search_spin_since = now
   spun = now - search_spin_since
@@ -722,7 +802,7 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     print(f'⚠️ {follow_recovery_note}', flush=True)
     return 'S', follow_recovery_note, False
 
-  follow_recovery_note = f'search spin {spun:.1f}s'
+  follow_recovery_note = f'search spin {spun:.1f}s (find person)'
   return 'Z', follow_recovery_note, False
 
 
@@ -959,9 +1039,13 @@ def draw_people(
     is_tgt = target is not None and p is target
     if is_tgt:
       cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+      aim_cx = int(p.get('aim_cx', (x1 + x2) / 2))
+      aim_mode = str(p.get('aim_mode', 'body'))
+      cv2.circle(frame, (aim_cx, min(frame.shape[0] - 8, y2 - 6)), 6, (0, 255, 255), -1)
+      cv2.line(frame, (aim_cx, y1), (aim_cx, y2), (0, 255, 255), 1)
       cv2.putText(
-          frame, '已鎖定', (x1, max(22, y1 - 10)),
-          cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA,
+          frame, f'LOCK {aim_mode}', (x1, max(22, y1 - 10)),
+          cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2, cv2.LINE_AA,
       )
       # 畫鎖定目標骨架
       kpts = p['kpts']
@@ -1114,7 +1198,7 @@ def control_loop() -> None:
           persist=True,
           tracker=TRACKER_CFG,
           imgsz=YOLO_IMGSZ,
-          conf=0.5,
+          conf=YOLO_CONF,
           verbose=False,
       )
       result = results[0]
@@ -1124,9 +1208,16 @@ def control_loop() -> None:
       annotated = frame.copy()
       annotated = draw_people(annotated, people, locked_target_id, target)
 
+      global aim_mode_note
       has_person = target is not None
-      offset = float(target['offset']) if target else 0.0
-      bbox = target['bbox'] if target else None
+      if target is not None:
+        offset = float(target['offset'])
+        aim_mode_note = str(target.get('aim_mode') or 'body')
+        bbox = target['bbox']
+      else:
+        offset = 0.0
+        aim_mode_note = 'lost'
+        bbox = None
 
       pose = None
       if target is not None and target['kpts'] is not None:

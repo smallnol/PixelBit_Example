@@ -35,11 +35,11 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -22;
 
-// 前進維持；L/R 柔和差速（Pi 端另有短轉脈衝，避免連續轉過頭）
+// 前進維持；L/R 小幅度差速持續轉（Pi continuous 置中，避免暴衝）
 const int BASE_FORWARD_SPEED = 85;
-const int BASE_TURN_SPEED = 68;   // L/R 外側
-const int BASE_TURN_INNER = 44;   // L/R 內側（差較小＝轉慢，較不易過衝）
-const int BASE_SPIN_SPEED = 55;   // Z 遺失搜尋才原地自轉
+const int BASE_TURN_SPEED = 58;   // L/R 外側（小幅度）
+const int BASE_TURN_INNER = 46;   // L/R 內側（差約 12 → 緩轉）
+const int BASE_SPIN_SPEED = 52;   // Z 出畫搜尋自轉
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 
 BMP73T104 myM1(2, DCMotor); // 左後
