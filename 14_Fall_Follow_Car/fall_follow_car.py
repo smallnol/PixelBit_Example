@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-no-false-left'
+APP_VERSION = 'fall-follow-2026-11-29-speed70-reverse'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -73,9 +73,10 @@ SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in
     'False',
 }
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
-TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.35'))
-TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.15'))
+# pulse：短轉→停看，降低未送到 UNO 前就轉過頭
+TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.18'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.35'))
 STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.18'))
 # 開啟跟隨後先穩定再動，避免一開跟隨就猛轉
 FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
@@ -1213,7 +1214,7 @@ def draw_hud(
 
   follow_zh = '跟隨中' if following else '待機'
   fall_zh = '跌倒偵測' if detecting else ''
-  cmd_map = {'F': '前進', 'L': '左轉', 'R': '右轉', 'Z': '搜尋', 'S': '停止', 'X': '急停'}
+  cmd_map = {'F': '前進', 'B': '倒退', 'L': '左轉', 'R': '右轉', 'Z': '搜尋', 'S': '停止', 'X': '急停'}
   cmd_zh = cmd_map.get(cmd, cmd)
   parts = [follow_zh]
   if fall_zh:
@@ -1414,7 +1415,7 @@ def control_loop() -> None:
         next_forward = False
       elif following:
         motor.send(cmd)
-      elif man_cmd and now <= man_until and man_cmd in {'F', 'L', 'R', 'S', 'X', 'Z'}:
+      elif man_cmd and now <= man_until and man_cmd in {'F', 'B', 'L', 'R', 'S', 'X', 'Z'}:
         motor.send(cmd, force=True)
         if man_cmd in {'S', 'X'}:
           next_forward = False
@@ -1649,6 +1650,8 @@ INDEX_HTML = """
             <button id="btnS" class="ghost" onclick="tap('S')">停止</button>
             <button id="btnR" class="accent" onmousedown="hold('R')" onmouseup="releaseHold()" ontouchstart="hold('R')" ontouchend="releaseHold()">右轉</button>
             <span class="spacer"></span>
+            <button id="btnB" class="ghost" onmousedown="hold('B')" onmouseup="releaseHold()" ontouchstart="hold('B')" ontouchend="releaseHold()">倒退</button>
+            <span class="spacer"></span>
             <button class="off" onclick="tap('X')">緊急煞停</button>
             <span class="spacer"></span>
           </div>
@@ -1690,7 +1693,7 @@ INDEX_HTML = """
   </main>
   <script>
     const AVOID = {{ avoid }};
-    const CMD_ZH = {F:'前進', L:'左轉', R:'右轉', Z:'搜尋中', S:'停止', X:'緊急煞停'};
+    const CMD_ZH = {F:'前進', B:'倒退', L:'左轉', R:'右轉', Z:'搜尋中', S:'停止', X:'緊急煞停'};
     let holdTimer = null;
     let following = false;
 
@@ -1720,7 +1723,7 @@ INDEX_HTML = """
     }
     function setManualEnabled(on) {
       following = on;
-      ['btnF','btnL','btnR'].forEach(id => {
+      ['btnF','btnB','btnL','btnR'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = on;
       });
@@ -1942,7 +1945,7 @@ def api_manual_cmd():
   global manual_cmd, manual_cmd_until
   data = request.get_json(silent=True) or {}
   cmd = str(data.get('cmd', 'S')).upper()[:1]
-  if cmd not in {'F', 'L', 'R', 'Z', 'S', 'X'}:
+  if cmd not in {'F', 'B', 'L', 'R', 'Z', 'S', 'X'}:
     return jsonify({'ok': False, 'error': 'invalid cmd'}), 400
   hold_ms = float(data.get('hold_ms', 300))
   hold_ms = max(80.0, min(hold_ms, 2000.0))

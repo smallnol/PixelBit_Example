@@ -11,7 +11,7 @@
 相機 → Pi YOLO-pose + ByteTrack → 鎖定目標左右偏移
 身上 Tag --UWB--> 車上 ESP32 → USB → Pi（D:公尺）
 正前 VL53 → UNO I2C → SoftSerial O:mm → ESP32 GPIO16 → USB → Pi
-Pi 命令 F/L/R/Z/S/X → USB → ESP32 GPIO17 → UNO D10 → 馬達
+Pi 命令 F/B/L/R/Z/S/X → USB → ESP32 GPIO17 → UNO D10 → 馬達
 ```
 
 接線要點：

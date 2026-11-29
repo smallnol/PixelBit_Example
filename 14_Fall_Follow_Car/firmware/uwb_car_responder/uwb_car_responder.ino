@@ -6,7 +6,7 @@
  * USB（115200，接樹莓派）：
  *   輸出距離：D:1.85
  *   輸出避障：O:320   ← 來自 UNO（正前 mm）
- *   接收馬達：F/L/R/Z/S/X（Pi 寫入同一 USB）
+ *   接收馬達：F/B/L/R/Z/S/X（Pi 寫入同一 USB；B=倒退）
  *
  * Serial2：
  *   TX GPIO17 → UNO D10（轉傳馬達命令）
@@ -76,7 +76,8 @@ void msg_get_ts(const uint8_t *ts_field, uint32_t *ts) {
 
 bool is_motor_cmd(char c) {
   char u = toupper(c);
-  return u == 'F' || u == 'L' || u == 'R' || u == 'Z' || u == 'S' || u == 'X';
+  return u == 'F' || u == 'B' || u == 'L' || u == 'R' ||
+         u == 'Z' || u == 'S' || u == 'X';
 }
 
 void pollUsbMotorCmds() {

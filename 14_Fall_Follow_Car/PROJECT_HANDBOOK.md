@@ -69,7 +69,7 @@
         車上 ESP32-UWB                  樹莓派 5 + 相機
         (Responder)                    YOLOv8-pose
                 │ USB: D:xx.xx / O:a,b,c,d     │
-                │ USB: F/L/R/Z/S/X 命令 ◄──────┘
+                │ USB: F/B/L/R/Z/S/X 命令 ◄──────┘
                 │
      GPIO17 → UNO D10（命令）
      GPIO16 ← UNO D11（O: 正前 mm）
@@ -264,7 +264,7 @@ LINE 官方訊息**不能直接塞本機檔案**，必須是伺服器可抓的 *
                                          ▼
                                     樹莓派 5 + 相機
                                          │
-              GPIO17 ────────────────────┘──► UNO D10（F/L/R/Z/S/X）
+              GPIO17 ────────────────────┘──► UNO D10（F/B/L/R/Z/S/X）
               GPIO16 ◄────────────────────── UNO D11（O:左前,正前,右前,正後）
               GND 共地
 
@@ -280,13 +280,14 @@ VL53×1 正前：VCC/GND/SDA/SCL；XSHUT 不接；O:mm
 
 ### 6.3 馬達命令語意（UNO Pi-slave）
 
-| 字元 | 意義 |
-|------|------|
-| `F` | Forward |
-| `L` / `R` | 左／右轉（對準） |
-| `Z` | 搜尋自轉 |
-| `S` | Stop |
-| `X` | Emergency stop（跌倒確認） |
+| 字元 | 意義 | 約略 PWM |
+|------|------|----------|
+| `F` | Forward | 70 |
+| `B` | Reverse（手動／網頁） | 60 |
+| `L` / `R` | 左／右轉（外側／內側） | 70 / 50 |
+| `Z` | 搜尋自轉 | ±50 |
+| `S` | Stop | 0 |
+| `X` | Emergency stop（跌倒確認） | brake |
 
 ---
 

@@ -52,7 +52,7 @@ VL53 正前×1：
 
 ### 協定
 
-- Pi → UNO：`F/L/R/Z/S/X`
+- Pi → UNO：`F/B/L/R/Z/S/X`（`B`=倒退）
 - UNO → Pi：`O:320`（正前 mm）
 - ESP32 → Pi：`D:1.85`（UWB m）
 

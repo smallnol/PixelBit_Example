@@ -17,7 +17,7 @@ ESP32 函式庫：`dw3000`
 ## 接線
 
 ```
-ESP32 GPIO17 → UNO D10   （馬達命令）
+ESP32 GPIO17 → UNO D10   （馬達命令 F/B/L/R/Z/S/X）
 UNO D11 → ESP32 GPIO16   （O: 正前 mm）
 GND 共地
 

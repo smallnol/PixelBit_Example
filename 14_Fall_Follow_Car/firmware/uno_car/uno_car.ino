@@ -4,7 +4,7 @@
  * ※ 2026-11-25：改為僅 1 顆正前 VL53（不再用左前／右前／正後）。
  *
  * 接線：
- *   ESP32 GPIO17 (TX2) → UNO D10（SoftwareSerial RX，收 F/L/R/Z/S/X）
+ *   ESP32 GPIO17 (TX2) → UNO D10（SoftwareSerial RX，收 F/B/L/R/Z/S/X）
  *   UNO D11 (SoftSerial TX) → ESP32 GPIO16（回傳 O:mm）
  *   GND 共地
  *
@@ -35,15 +35,14 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -22;
 
-// 實機靜摩擦大：速度太低會「完全不動，用手撥才慢慢轉」→ 需要夠大起步扭力
-const int BASE_FORWARD_SPEED = 72;
-const int FWD_KICK_SPEED = 92;      // 起步瞬間加大，克服靜摩擦
-const unsigned long FWD_KICK_MS = 280;
+// 統一配速：前進約 70；左右轉外側 70 / 內側 50；自轉左右各 50，避免暴衝
+const int BASE_FORWARD_SPEED = 70;
+const int BASE_REVERSE_SPEED = 60;
 const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
-const int BASE_TURN_SPEED = 88;
-const int BASE_TURN_INNER = 20;
-const int BASE_SPIN_SPEED = 60;
+const int BASE_TURN_SPEED = 70;
+const int BASE_TURN_INNER = 50;
+const int BASE_SPIN_SPEED = 50;
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
 const bool ENABLE_TOF_AVOID = true;
@@ -67,6 +66,7 @@ const int DIR_M4 = 1;
 enum Cmd : char {
   CMD_NONE = 0,
   CMD_FORWARD = 'F',
+  CMD_REVERSE = 'B',
   CMD_LEFT = 'L',
   CMD_RIGHT = 'R',
   CMD_SPIN = 'Z',
@@ -80,7 +80,6 @@ unsigned long lastCmdTime = 0;
 unsigned long lastApplyTime = 0;
 unsigned long lastTelemTime = 0;
 unsigned long lastRampTime = 0;
-unsigned long forwardKickUntil = 0;
 
 int curLeft = 0;
 int curRight = 0;
@@ -144,14 +143,14 @@ void emergencyBrake() {
 void cmdToTargets(char cmd, int &L, int &R) {
   switch (cmd) {
     case CMD_FORWARD: {
-      int spd = BASE_FORWARD_SPEED;
-      if (millis() < forwardKickUntil) {
-        spd = FWD_KICK_SPEED;
-      }
-      L = constrain(spd + FWD_ADD_L, -100, 100);
-      R = constrain(spd + FWD_ADD_R, -100, 100);
+      L = constrain(BASE_FORWARD_SPEED + FWD_ADD_L, -100, 100);
+      R = constrain(BASE_FORWARD_SPEED + FWD_ADD_R, -100, 100);
       break;
     }
+    case CMD_REVERSE:
+      L = -BASE_REVERSE_SPEED;
+      R = -BASE_REVERSE_SPEED;
+      break;
     case CMD_LEFT:
       L = BASE_TURN_INNER;
       R = BASE_TURN_SPEED;
@@ -184,16 +183,14 @@ void softApplyTargets(bool force) {
   if (!force && (now - lastRampTime < SOFT_RAMP_MS)) return;
   lastRampTime = now;
 
-  // 前進中持續刷新 kick 目標
-  if (activeCmd == CMD_FORWARD) {
-    cmdToTargets(CMD_FORWARD, tgtLeft, tgtRight);
-  }
-
-  int step = 18;
-  if (activeCmd == CMD_FORWARD) {
-    step = (millis() < forwardKickUntil) ? 30 : 14;
-  } else if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT || activeCmd == CMD_SPIN) {
-    step = 26;
+  // 轉向／自轉爬升放慢，降低「指令還沒到就轉過頭」的體感過衝
+  int step = 10;
+  if (activeCmd == CMD_FORWARD || activeCmd == CMD_REVERSE) {
+    step = 10;
+  } else if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT) {
+    step = 12;
+  } else if (activeCmd == CMD_SPIN) {
+    step = 10;
   }
   if ((curLeft > 0 && tgtLeft < 0) || (curLeft < 0 && tgtLeft > 0)) {
     tgtLeft = 0;
@@ -235,17 +232,10 @@ void setActiveCommand(char cmd, bool force) {
 
   emergencyHold = false;
   if (force && (activeCmd == CMD_STOP || activeCmd == CMD_BRAKE) &&
-      (cmd == CMD_FORWARD || cmd == CMD_LEFT || cmd == CMD_RIGHT || cmd == CMD_SPIN)) {
+      (cmd == CMD_FORWARD || cmd == CMD_REVERSE || cmd == CMD_LEFT ||
+       cmd == CMD_RIGHT || cmd == CMD_SPIN)) {
     clearMotorFaults();
     Serial.println(F("cleared OCP before move"));
-  }
-
-  if (cmd == CMD_FORWARD && activeCmd != CMD_FORWARD) {
-    forwardKickUntil = millis() + FWD_KICK_MS;
-    Serial.println(F("FWD kick start"));
-  }
-  if (cmd != CMD_FORWARD) {
-    forwardKickUntil = 0;
   }
 
   activeCmd = cmd;
@@ -253,17 +243,12 @@ void setActiveCommand(char cmd, bool force) {
   if (cmd == CMD_STOP) {
     softApplyTargets(true);
   } else if (force) {
-    // 起步直接跳到較高 PWM，避免慢爬升推不動
-    if (cmd == CMD_FORWARD) {
-      curLeft = 0;
-      curRight = 0;
-    }
     softApplyTargets(true);
   }
 }
 
 bool isValidCmd(char c) {
-  return c == CMD_FORWARD || c == CMD_LEFT || c == CMD_RIGHT ||
+  return c == CMD_FORWARD || c == CMD_REVERSE || c == CMD_LEFT || c == CMD_RIGHT ||
          c == CMD_SPIN || c == CMD_STOP || c == CMD_BRAKE;
 }
 
@@ -402,7 +387,7 @@ void setup() {
   requestedCmd = CMD_STOP;
   lastCmdTime = millis();
 
-  Serial.print(F("命令 F/L/R/Z/S/X｜O:正前mm｜AVOID "));
+  Serial.print(F("命令 F/B/L/R/Z/S/X｜O:正前mm｜AVOID "));
   Serial.print(AVOID_MM);
   Serial.print(F("｜offset "));
   Serial.print(TOF_OFFSET_MM);
@@ -439,7 +424,7 @@ void loop() {
     softApplyTargets(false);
   }
 
-  if (activeCmd == CMD_FORWARD || activeCmd == CMD_LEFT ||
+  if (activeCmd == CMD_FORWARD || activeCmd == CMD_REVERSE || activeCmd == CMD_LEFT ||
       activeCmd == CMD_RIGHT || activeCmd == CMD_SPIN) {
     if (millis() - lastApplyTime >= CMD_REFRESH_MS) {
       softApplyTargets(true);
