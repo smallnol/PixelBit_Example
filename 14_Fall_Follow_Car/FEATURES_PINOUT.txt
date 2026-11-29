@@ -24,7 +24,7 @@
 
 【三、協定】
 Pi ← ESP32：D:x.xx 、 O:mm（正前）
-Pi → ESP32 → UNO：F/B/L/R/Z/S/X（B=倒退；F≈70、L/R 外側75／內側50、Z≈50）
+Pi → ESP32 → UNO：F/B/L/R/Z/S/X（B=倒退；F≈70、L/R 外側75／內側50、Z≈±65）
 ESP32 GPIO17 → UNO D10；UNO D11 → ESP32 GPIO16
 
 【四、腳位】

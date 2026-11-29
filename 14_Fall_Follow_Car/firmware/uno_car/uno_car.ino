@@ -42,7 +42,7 @@ const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
 const int BASE_TURN_SPEED = 75;
 const int BASE_TURN_INNER = 50;
-const int BASE_SPIN_SPEED = 50;
+const int BASE_SPIN_SPEED = 65;
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
 const bool ENABLE_TOF_AVOID = true;
@@ -183,24 +183,26 @@ void softApplyTargets(bool force) {
   if (!force && (now - lastRampTime < SOFT_RAMP_MS)) return;
   lastRampTime = now;
 
-  // 轉向／自轉爬升放慢，降低「指令還沒到就轉過頭」的體感過衝
+  // 轉向／自轉爬升放慢；換向先踩 0，但不可改寫 tgt（否則 Z 左輪目標會永遠卡在 0）
   int step = 10;
   if (activeCmd == CMD_FORWARD || activeCmd == CMD_REVERSE) {
     step = 10;
   } else if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT) {
     step = 12;
   } else if (activeCmd == CMD_SPIN) {
-    step = 10;
+    step = 14;
   }
-  if ((curLeft > 0 && tgtLeft < 0) || (curLeft < 0 && tgtLeft > 0)) {
-    tgtLeft = 0;
+  int desireL = tgtLeft;
+  int desireR = tgtRight;
+  if ((curLeft > 0 && desireL < 0) || (curLeft < 0 && desireL > 0)) {
+    desireL = 0;
   }
-  if ((curRight > 0 && tgtRight < 0) || (curRight < 0 && tgtRight > 0)) {
-    tgtRight = 0;
+  if ((curRight > 0 && desireR < 0) || (curRight < 0 && desireR > 0)) {
+    desireR = 0;
   }
 
-  int nL = stepToward(curLeft, tgtLeft, step);
-  int nR = stepToward(curRight, tgtRight, step);
+  int nL = stepToward(curLeft, desireL, step);
+  int nR = stepToward(curRight, desireR, step);
   if (nL == curLeft && nR == curRight && !force) return;
 
   setLeftMotors(nL);

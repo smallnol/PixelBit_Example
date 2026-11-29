@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-manual-spin'
+APP_VERSION = 'fall-follow-2026-11-29-spin-fix'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -1581,6 +1581,7 @@ INDEX_HTML = """
     .aside { display: flex; flex-direction: column; gap: 12px; }
     .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-width: 260px; }
     .pad .spacer { visibility: hidden; }
+    .pad button[data-hold] { touch-action: none; user-select: none; }
     .metric-big {
       font-size: 2rem; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: .02em;
     }
@@ -1644,13 +1645,13 @@ INDEX_HTML = """
           <p class="metric-sub" style="margin:0 0 10px">跟隨開啟時方向鍵停用；緊急煞停永遠可用</p>
           <div class="pad">
             <span class="spacer"></span>
-            <button id="btnF" class="on" onmousedown="hold('F')" onmouseup="releaseHold()" ontouchstart="hold('F')" ontouchend="releaseHold()">前進</button>
+            <button id="btnF" class="on" data-hold="F">前進</button>
             <span class="spacer"></span>
-            <button id="btnL" class="accent" onmousedown="hold('L')" onmouseup="releaseHold()" ontouchstart="hold('L')" ontouchend="releaseHold()">左轉</button>
+            <button id="btnL" class="accent" data-hold="L">左轉</button>
             <button id="btnS" class="ghost" onclick="tap('S')">停止</button>
-            <button id="btnR" class="accent" onmousedown="hold('R')" onmouseup="releaseHold()" ontouchstart="hold('R')" ontouchend="releaseHold()">右轉</button>
-            <button id="btnZ" class="accent" onmousedown="hold('Z')" onmouseup="releaseHold()" ontouchstart="hold('Z')" ontouchend="releaseHold()">自轉</button>
-            <button id="btnB" class="ghost" onmousedown="hold('B')" onmouseup="releaseHold()" ontouchstart="hold('B')" ontouchend="releaseHold()">倒退</button>
+            <button id="btnR" class="accent" data-hold="R">右轉</button>
+            <button id="btnZ" class="accent" data-hold="Z">自轉</button>
+            <button id="btnB" class="ghost" data-hold="B">倒退</button>
             <span class="spacer"></span>
             <button class="off" onclick="tap('X')">緊急煞停</button>
             <span class="spacer"></span>
@@ -1711,16 +1712,32 @@ INDEX_HTML = """
     }
     function hold(cmd) {
       if (following && cmd !== 'X') return;
-      api('/api/manual_cmd', 'POST', {cmd, hold_ms: 400});
+      const ms = (cmd === 'Z') ? 700 : 450;
+      api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms});
       if (holdTimer) clearInterval(holdTimer);
       holdTimer = setInterval(() => {
-        api('/api/manual_cmd', 'POST', {cmd, hold_ms: 400});
-      }, 250);
+        api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms});
+      }, 220);
     }
     function releaseHold() {
       if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
-      api('/api/manual_cmd', 'POST', {cmd: 'S', hold_ms: 150});
+      api('/api/manual_cmd', 'POST', {cmd: 'S', hold_ms: 200});
     }
+    // pointer 事件：避免手機 touchend+mouseup 連發，自轉剛起來就被 S 砍掉
+    document.querySelectorAll('[data-hold]').forEach((el) => {
+      const cmd = el.getAttribute('data-hold');
+      el.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        try { el.setPointerCapture(e.pointerId); } catch (_) {}
+        hold(cmd);
+      });
+      el.addEventListener('pointerup', (e) => {
+        e.preventDefault();
+        releaseHold();
+      });
+      el.addEventListener('pointercancel', () => releaseHold());
+      el.addEventListener('lostpointercapture', () => releaseHold());
+    });
     function setManualEnabled(on) {
       following = on;
       ['btnF','btnB','btnL','btnR','btnZ'].forEach(id => {
