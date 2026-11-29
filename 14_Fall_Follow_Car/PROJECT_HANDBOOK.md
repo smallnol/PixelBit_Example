@@ -298,7 +298,7 @@ VL53×1 正前：VCC/GND/SDA/SCL；XSHUT 不接；O:mm
 | 變數 | 預設概念 | 用途 |
 |------|----------|------|
 | `UWB_SERIAL_PORT` / `MOTOR_SERIAL_PORT` | `/dev/ttyUSB0` | 距離與命令（可同一口） |
-| `START_DIST` / `STOP_DIST` | 2.0 / 1.8 m | 跟隨距離門檻 |
+| `START_DIST` / `STOP_DIST` | 3.0 / 2.5 m | 跟隨距離門檻（置中後才前進） |
 | `CENTER_DEADZONE` | 0.18 | 置中寬度；太小會左右晃、易轉丟目標 |
 | `FALL_SENSITIVITY` | 1.45 | 跌倒／蹲下靈敏度 |
 | `ROLLING_BUFFER_SECONDS` | 30 | 前情緩衝長度 |

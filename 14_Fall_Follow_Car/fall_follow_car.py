@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-manual-hold-fix'
+APP_VERSION = 'fall-follow-2026-11-29-follow-3m-bias'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -59,31 +59,32 @@ MOTOR_BAUD = int(
 MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 
 # --- 跟隨參數 ---
-START_DIST = float(os.getenv('START_DIST', '2.0'))
-STOP_DIST = float(os.getenv('STOP_DIST', '1.8'))
+START_DIST = float(os.getenv('START_DIST', '3.0'))
+STOP_DIST = float(os.getenv('STOP_DIST', '2.5'))
 # ===== 置中優先（距離再遠也先轉到畫面中央，再 UWB 前進）=====
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.25'))  # 偏出此值才轉
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.18'))  # 須小於 DEADZONE；回到此內立刻停轉
-# 距離夠遠且大致置中 → 允許前進
-FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.30'))
-# 鎖定短暫 LOST 但畫面仍有人：跟畫面中央最近的人（禁止空白自轉把中央人轉丟）
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.22'))  # 偏出此值才轉
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.14'))  # 須小於 DEADZONE；回到此內立刻停轉
+# 已停轉後才允許前進的偏離上限（勿大於死區）
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.20'))
+# 鎖定短暫 LOST 但畫面仍有人：跟最後方位那側的人（禁止空白自轉把人轉丟）
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
     'false',
     'False',
 }
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-# pulse：短轉→停看，降低未送到 UNO 前就轉過頭
-TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
-TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.18'))
-TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.35'))
-STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.18'))
+# continuous：偏離持續 L/R；pulse：短轉→停看
+TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.35'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.20'))
+STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.30'))
 # 開啟跟隨後先穩定再動，避免一開跟隨就猛轉
 FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
-# 有肩／髖用上身瞄準；只有腳入鏡才用腳
+# 有肩／髖用上身瞄準；只有腳／下半身入鏡用腳踝
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
 KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
-YOLO_CONF = float(os.getenv('YOLO_CONF', '0.35'))
+KP_FEET_CONF = float(os.getenv('KP_FEET_CONF', '0.12'))
+YOLO_CONF = float(os.getenv('YOLO_CONF', '0.28'))
 UWB_STALE_SECONDS = float(os.getenv('UWB_STALE_SECONDS', '1.0'))
 TOF_STALE_SECONDS = float(os.getenv('TOF_STALE_SECONDS', '1.0'))
 CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.12'))
@@ -106,9 +107,10 @@ if _hsv_search_legacy:
     HSV_REID_REACQUIRE = float(_hsv_search_legacy)
   except ValueError:
     pass
-LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.45'))
-SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '0.8'))
-LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '1').strip() not in {'0', 'false', 'False'}
+LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.35'))
+# 遺失後先依最後方位小轉，再自轉（勿一遺失就 Z）
+SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '2.5'))
+LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'false', 'False'}
 Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '15.0'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
@@ -157,6 +159,7 @@ manual_cmd_until = 0.0
 
 # --- 跟隨復原／正前避障狀態 ---
 last_seen_offset = 0.0
+last_bias_dir: str | None = None  # 'L' | 'R'：人往哪側離開
 target_lost_since: float | None = None
 search_spin_since: float | None = None
 search_exhausted = False
@@ -518,11 +521,33 @@ def aim_cx_and_mode(
     frame_w: float,
     frame_h: float,
 ) -> tuple[float, str]:
-  """瞄準點：有上身用肩／髖（較穩）；只有腳入鏡才用腳踝／膝。"""
+  """瞄準點：全身用肩／髖；畫面只剩腳／下半身時改跟腳踝（算有看到人）。"""
   del frame_w
   x1, y1, x2, y2 = bbox
+  # 框偏畫面下方 → 多半只拍到腳／小腿，優先用腳轉向
+  lower_dominant = y1 > frame_h * 0.30
+  box_h = max(1.0, float(y2 - y1))
+  tall_partial = (y2 >= frame_h * 0.92) and (box_h < frame_h * 0.55)
+
+  def _feet_aim() -> tuple[float, str] | None:
+    if not AIM_FEET or kpts is None:
+      return None
+    for idxs, label in (
+        ((15, 16), 'feet'),
+        ((13, 14), 'knees'),
+    ):
+      mx = _mean_kp_x(kpts, idxs, KP_FEET_CONF)
+      if mx is not None:
+        return mx, label
+    return None
+
+  if kpts is not None and (lower_dominant or tall_partial):
+    feet = _feet_aim()
+    if feet is not None:
+      return feet
+    return (x1 + x2) / 2.0, 'legs-box'
+
   if kpts is not None:
-    # 全身可見：肩 → 髖（避免腳偏一側造成「永遠微左就左轉」）
     for idxs, label in (
         ((5, 6), 'shoulders'),
         ((11, 12), 'hips'),
@@ -530,15 +555,10 @@ def aim_cx_and_mode(
       mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
       if mx is not None:
         return mx, label
-    if AIM_FEET:
-      for idxs, label in (
-          ((15, 16), 'feet'),
-          ((13, 14), 'knees'),
-      ):
-        mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
-        if mx is not None:
-          return mx, label
-  if y1 > frame_h * 0.28:
+    feet = _feet_aim()
+    if feet is not None:
+      return feet
+  if lower_dominant or tall_partial:
     return (x1 + x2) / 2.0, 'legs-box'
   return (x1 + x2) / 2.0, 'body'
 
@@ -821,8 +841,17 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
   return need, f'center-first {need} pulse aim={aim_mode_note} off={offset:+.2f}'
 
 
+def _bias_dir_from_last_seen() -> str | None:
+  """依最後看到的左右偏離決定搜尋方向。"""
+  if last_seen_offset < -0.06:
+    return 'L'
+  if last_seen_offset > 0.06:
+    return 'R'
+  return last_bias_dir
+
+
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """出畫：短寬限 →（可選）依最後方位帶一下 → 直接自轉找人。"""
+  """出畫：短寬限 → 往人離開方向小轉 → 仍找不到才自轉。"""
   global target_lost_since, search_spin_since, search_exhausted, follow_recovery_note
 
   _reset_steer_pulse()
@@ -841,22 +870,17 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     follow_recovery_note = f'lost grace {lost_for:.1f}s hold'
     return 'S', follow_recovery_note, False
 
-  # 直接自轉找人（機器人搜尋）；可先極短依最後方位帶一下
-  if not LOST_SPIN_DIRECT and lost_for - LOST_GRACE_SECONDS < SEARCH_BIAS_SECONDS:
-    if last_seen_offset < -0.12:
-      follow_recovery_note = 'search bias L (last offset)'
-      return 'L', follow_recovery_note, False
-    if last_seen_offset > 0.12:
-      follow_recovery_note = 'search bias R (last offset)'
-      return 'R', follow_recovery_note, False
+  after_grace = lost_for - LOST_GRACE_SECONDS
+  bias_dir = _bias_dir_from_last_seen()
 
-  if LOST_SPIN_DIRECT and lost_for - LOST_GRACE_SECONDS < SEARCH_BIAS_SECONDS:
-    if last_seen_offset < -0.20:
-      follow_recovery_note = 'pre-spin bias L'
-      return 'L', follow_recovery_note, False
-    if last_seen_offset > 0.20:
-      follow_recovery_note = 'pre-spin bias R'
-      return 'R', follow_recovery_note, False
+  # 預設：先往最後方位小轉；LOST_SPIN_DIRECT=1 才幾乎立刻自轉
+  bias_window = 0.25 if LOST_SPIN_DIRECT else SEARCH_BIAS_SECONDS
+  if after_grace < bias_window and bias_dir in {'L', 'R'}:
+    follow_recovery_note = (
+        f'search bias {bias_dir} {after_grace:.1f}s '
+        f'(last off={last_seen_offset:+.2f})'
+    )
+    return bias_dir, follow_recovery_note, False
 
   if search_spin_since is None:
     search_spin_since = now
@@ -867,7 +891,7 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     print(f'⚠️ {follow_recovery_note}', flush=True)
     return 'S', follow_recovery_note, False
 
-  follow_recovery_note = f'search spin {spun:.1f}s (find person)'
+  follow_recovery_note = f'search spin {spun:.1f}s after bias (find person)'
   return 'Z', follow_recovery_note, False
 
 
@@ -916,23 +940,15 @@ def _follow_centered_motion(
     now: float,
     tag: str,
 ) -> tuple[str, str, bool]:
-  """置中帶內：依 UWB 前進／停止；偏出才轉向。"""
-  roughly = abs(offset) <= max(FORWARD_OFFSET_MAX, CENTER_DEADZONE)
-  if roughly:
-    _reset_steer_pulse()
-    if not dist_ok or distance is None:
-      return 'S', f'{tag} centered UWB stale -> S', False
-    if distance >= START_DIST:
-      return 'F', f'{tag} near-center dist {distance:.2f}m -> F', True
-    if distance < STOP_DIST:
-      return 'S', f'{tag} near-center dist {distance:.2f}m -> S', False
-    if prev_forward:
-      return 'F', f'{tag} band {distance:.2f}m keep F', True
-    return 'S', f'{tag} band {distance:.2f}m keep S', False
-
+  """先跟著腳／身體置中轉向；停轉後才依 UWB 前進（≥START_DIST）。"""
   turn_cmd, turn_note = _center_first_turn(offset, now)
   if turn_cmd is not None:
     return turn_cmd, f'{tag} {turn_note}', False
+
+  fwd_gate = min(abs(FORWARD_OFFSET_MAX), abs(CENTER_DEADZONE))
+  if abs(offset) > fwd_gate:
+    return 'S', f'{tag} wait-center off={offset:+.2f} aim={aim_mode_note}', False
+
   if not dist_ok or distance is None:
     return 'S', f'{tag} centered UWB stale -> S', False
   if distance >= START_DIST:
@@ -959,7 +975,7 @@ def decide_command(
     people_visible: int = 0,
     nearest_offset: float = 0.0,
 ) -> tuple[str, str, bool]:
-  global last_seen_offset, target_lost_since, search_spin_since
+  global last_seen_offset, last_bias_dir, target_lost_since, search_spin_since
   global search_exhausted, stuck_forward_since, stuck_dist_ref, follow_recovery_note
   global follow_engage_at
 
@@ -997,13 +1013,17 @@ def decide_command(
     settle_left = FOLLOW_SETTLE_SECONDS - (now - follow_engage_at)
     return 'S', f'follow settle {settle_left:.1f}s hold', False
 
-  # 鎖定目標暫時 LOST，但畫面還有人：禁止自轉；改跟最靠近中央者
+  # 鎖定目標暫時 LOST，但畫面還有人（含只剩腳）：跟最後方位那側，禁止空白自轉
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
     if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
-      follow_recovery_note = 'soft-lock: visible person (HSV pending)'
+      follow_recovery_note = f'soft-lock feet/body off={nearest_offset:+.2f}'
       last_seen_offset = float(nearest_offset)
+      if nearest_offset < -0.06:
+        last_bias_dir = 'L'
+      elif nearest_offset > 0.06:
+        last_bias_dir = 'R'
       cmd, status, nxt = _follow_centered_motion(
           nearest_offset, distance, dist_ok, prev_forward, now, 'soft',
       )
@@ -1011,6 +1031,10 @@ def decide_command(
       return _recover_when_target_lost(now)
   else:
     last_seen_offset = float(offset)
+    if offset < -0.06:
+      last_bias_dir = 'L'
+    elif offset > 0.06:
+      last_bias_dir = 'R'
     target_lost_since = None
     search_spin_since = None
     search_exhausted = False
@@ -1369,7 +1393,11 @@ def control_loop() -> None:
       need_lock = locked is None
       nearest_off = 0.0
       if people:
-        nearest_off = float(min(people, key=lambda p: abs(p['offset']))['offset'])
+        # soft-lock：優先靠近「人剛離開的方位」，不要永遠撿畫面正中央
+        ref = float(last_seen_offset)
+        nearest_off = float(
+            min(people, key=lambda p: abs(float(p['offset']) - ref))['offset']
+        )
       cmd, status, next_forward = decide_command(
           has_person,
           offset,
