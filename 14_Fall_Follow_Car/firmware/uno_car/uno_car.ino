@@ -35,12 +35,12 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -22;
 
-// 統一配速：前進約 70；左右轉外側 85 / 內側 45（差仍大，但內側高於起步力矩）
+// 統一配速：前進約 70；左右轉外側 75 / 內側 45
 const int BASE_FORWARD_SPEED = 70;
 const int BASE_REVERSE_SPEED = 60;
 const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
-const int BASE_TURN_SPEED = 85;
+const int BASE_TURN_SPEED = 75;
 const int BASE_TURN_INNER = 45;
 const int BASE_SPIN_SPEED = 50;
 const unsigned int MOTOR_CMD_GAP_US = 4000;
