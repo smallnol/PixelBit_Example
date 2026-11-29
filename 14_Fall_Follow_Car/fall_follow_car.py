@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-spin-fix'
+APP_VERSION = 'fall-follow-2026-11-29-manual-hold-fix'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -1698,35 +1698,41 @@ INDEX_HTML = """
     let holdTimer = null;
     let following = false;
 
-    async function api(path, method='GET', body=null) {
+    let holdActive = null; // 目前按住的命令
+    async function api(path, method='GET', body=null, doRefresh=true) {
       const opt = { method };
       if (body) {
         opt.headers = {'Content-Type': 'application/json'};
         opt.body = JSON.stringify(body);
       }
       await fetch(path, opt);
-      refresh();
+      // 按住期間不要每次 refresh，避免 DOM 更新弄丟 pointer → 提早變 S／像直行
+      if (doRefresh) refresh();
     }
     async function tap(cmd) {
       await api('/api/manual_cmd', 'POST', {cmd, hold_ms: 200});
     }
     function hold(cmd) {
       if (following && cmd !== 'X') return;
-      const ms = (cmd === 'Z') ? 700 : 450;
-      api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms});
+      holdActive = cmd;
+      const ms = 900;
+      api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms}, false);
       if (holdTimer) clearInterval(holdTimer);
       holdTimer = setInterval(() => {
-        api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms});
-      }, 220);
+        if (holdActive !== cmd) return;
+        api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms}, false);
+      }, 200);
     }
     function releaseHold() {
       if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
-      api('/api/manual_cmd', 'POST', {cmd: 'S', hold_ms: 200});
+      holdActive = null;
+      api('/api/manual_cmd', 'POST', {cmd: 'S', hold_ms: 250}, true);
     }
-    // pointer 事件：避免手機 touchend+mouseup 連發，自轉剛起來就被 S 砍掉
+    // pointer：只在真正 pointerup／cancel 鬆手；不要聽 lostpointercapture（手機常誤觸）
     document.querySelectorAll('[data-hold]').forEach((el) => {
       const cmd = el.getAttribute('data-hold');
       el.addEventListener('pointerdown', (e) => {
+        if (e.button != null && e.button !== 0) return;
         e.preventDefault();
         try { el.setPointerCapture(e.pointerId); } catch (_) {}
         hold(cmd);
@@ -1736,7 +1742,6 @@ INDEX_HTML = """
         releaseHold();
       });
       el.addEventListener('pointercancel', () => releaseHold());
-      el.addEventListener('lostpointercapture', () => releaseHold());
     });
     function setManualEnabled(on) {
       following = on;
