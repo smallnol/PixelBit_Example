@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-follow-3m-bias'
+APP_VERSION = 'fall-follow-2026-11-29-no-false-steer'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -62,10 +62,15 @@ MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 START_DIST = float(os.getenv('START_DIST', '3.0'))
 STOP_DIST = float(os.getenv('STOP_DIST', '2.5'))
 # ===== 置中優先（距離再遠也先轉到畫面中央，再 UWB 前進）=====
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.22'))  # 偏出此值才轉
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.14'))  # 須小於 DEADZONE；回到此內立刻停轉
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.28'))  # 偏出此值才轉（略寬，減少假轉向）
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.18'))  # 須小於 DEADZONE；回到此內立刻停轉
 # 已停轉後才允許前進的偏離上限（勿大於死區）
 FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.20'))
+# 腳／下半身瞄準時死區加寬，避免走路換腳造成「跟一半突然偏轉」
+FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.6'))
+# 剛轉完先停這秒數再允許 F，避免轉歪後立刻直行撞人
+FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.45'))
+OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.55'))  # 0=不平滑；越大越跟舊值
 # 鎖定短暫 LOST 但畫面仍有人：跟最後方位那側的人（禁止空白自轉把人轉丟）
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
@@ -114,7 +119,7 @@ LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'fals
 Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '15.0'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
-AVOID_MM = int(os.getenv('AVOID_MM', '250'))
+AVOID_MM = int(os.getenv('AVOID_MM', '350'))
 TRACKER_CFG = os.getenv('TRACKER_CFG', 'bytetrack.yaml').strip() or 'bytetrack.yaml'
 
 DIST_LINE_RE = re.compile(r'D:\s*([0-9]+(?:\.[0-9]+)?)', re.IGNORECASE)
@@ -175,6 +180,8 @@ turn_pulse_dir: str | None = None
 aim_mode_note = 'body'
 follow_engage_at: float | None = None
 locked_target_hist_upper: np.ndarray | None = None
+smoothed_offset: float | None = None
+last_turn_cmd_at = 0.0
 
 print('正在載入 YOLO-pose...')
 model = YOLO('yolov8n-pose.pt')
@@ -521,13 +528,25 @@ def aim_cx_and_mode(
     frame_w: float,
     frame_h: float,
 ) -> tuple[float, str]:
-  """瞄準點：全身用肩／髖；畫面只剩腳／下半身時改跟腳踝（算有看到人）。"""
+  """瞄準點：有肩／髖一定先用（直線跟隨穩）；只有上身關鍵點都沒有才用腳。"""
   del frame_w
   x1, y1, x2, y2 = bbox
-  # 框偏畫面下方 → 多半只拍到腳／小腿，優先用腳轉向
-  lower_dominant = y1 > frame_h * 0.30
+  # 幾乎只剩下半身：上緣很低、或貼底且框不夠高
+  lower_only = y1 > frame_h * 0.42
   box_h = max(1.0, float(y2 - y1))
-  tall_partial = (y2 >= frame_h * 0.92) and (box_h < frame_h * 0.55)
+  feet_crop = (y2 >= frame_h * 0.95) and (box_h < frame_h * 0.48) and (y1 > frame_h * 0.35)
+
+  def _upper_aim() -> tuple[float, str] | None:
+    if kpts is None:
+      return None
+    for idxs, label in (
+        ((5, 6), 'shoulders'),
+        ((11, 12), 'hips'),
+    ):
+      mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
+      if mx is not None:
+        return mx, label
+    return None
 
   def _feet_aim() -> tuple[float, str] | None:
     if not AIM_FEET or kpts is None:
@@ -541,26 +560,33 @@ def aim_cx_and_mode(
         return mx, label
     return None
 
-  if kpts is not None and (lower_dominant or tall_partial):
+  # 只要看得到上身，絕不用腳（走路換腳會讓車突然偏轉再直行撞人）
+  upper = _upper_aim()
+  if upper is not None:
+    return upper
+
+  if AIM_FEET and (lower_only or feet_crop):
     feet = _feet_aim()
     if feet is not None:
       return feet
     return (x1 + x2) / 2.0, 'legs-box'
 
-  if kpts is not None:
-    for idxs, label in (
-        ((5, 6), 'shoulders'),
-        ((11, 12), 'hips'),
-    ):
-      mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
-      if mx is not None:
-        return mx, label
-    feet = _feet_aim()
-    if feet is not None:
-      return feet
-  if lower_dominant or tall_partial:
+  feet = _feet_aim()
+  if feet is not None:
+    return feet
+  if lower_only or feet_crop:
     return (x1 + x2) / 2.0, 'legs-box'
   return (x1 + x2) / 2.0, 'body'
+
+
+def _smooth_offset(raw: float) -> float:
+  global smoothed_offset
+  alpha = min(max(OFFSET_SMOOTH, 0.0), 0.95)
+  if alpha <= 0.0 or smoothed_offset is None:
+    smoothed_offset = float(raw)
+  else:
+    smoothed_offset = alpha * float(smoothed_offset) + (1.0 - alpha) * float(raw)
+  return float(smoothed_offset)
 
 
 def clothing_hist(person: dict) -> np.ndarray | None:
@@ -782,12 +808,15 @@ def _reset_steer_pulse() -> None:
 
 
 def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
-  """人在畫面：偏出死區才 L/R；一回到死區內立刻停轉（舊滯回會在「看起來置中」時還繼續左轉）。"""
+  """人在畫面：偏出死區才 L/R；一回到死區內立刻停轉。腳瞄準時死區加寬。"""
   global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
+  global last_turn_cmd_at
 
   enter = max(abs(CENTER_DEADZONE), 0.05)
-  # 停轉門檻：至少與死區一樣寬，避免卡在「視覺已置中仍持續 L」
-  stop_dz = max(abs(CENTER_EXIT), enter * 0.7)
+  stop_dz = min(max(abs(CENTER_EXIT), 0.05), enter * 0.85)
+  if aim_mode_note in {'feet', 'knees', 'legs-box'}:
+    enter = min(0.55, enter * max(FEET_DEADZONE_SCALE, 1.0))
+    stop_dz = min(enter * 0.85, stop_dz * max(FEET_DEADZONE_SCALE, 1.0))
 
   # 最高優先：已在死區內 → 絕對不轉
   if abs(offset) <= stop_dz:
@@ -820,6 +849,7 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
     else:
       return None, f'already centered ({aim_mode_note}) off={offset:+.2f}'
 
+  last_turn_cmd_at = now
   if TURN_MODE != 'pulse':
     return need, f'center-first {need} cont aim={aim_mode_note} off={offset:+.2f}'
 
@@ -940,7 +970,7 @@ def _follow_centered_motion(
     now: float,
     tag: str,
 ) -> tuple[str, str, bool]:
-  """先跟著腳／身體置中轉向；停轉後才依 UWB 前進（≥START_DIST）。"""
+  """先置中轉向；停轉且過冷卻後才依 UWB 前進（避免轉歪立刻 F 撞人）。"""
   turn_cmd, turn_note = _center_first_turn(offset, now)
   if turn_cmd is not None:
     return turn_cmd, f'{tag} {turn_note}', False
@@ -948,6 +978,11 @@ def _follow_centered_motion(
   fwd_gate = min(abs(FORWARD_OFFSET_MAX), abs(CENTER_DEADZONE))
   if abs(offset) > fwd_gate:
     return 'S', f'{tag} wait-center off={offset:+.2f} aim={aim_mode_note}', False
+
+  since_turn = now - last_turn_cmd_at if last_turn_cmd_at else 999.0
+  if since_turn < FORWARD_AFTER_TURN_SECONDS:
+    left = FORWARD_AFTER_TURN_SECONDS - since_turn
+    return 'S', f'{tag} post-turn hold {left:.2f}s (no F yet)', False
 
   if not dist_ok or distance is None:
     return 'S', f'{tag} centered UWB stale -> S', False
@@ -1335,13 +1370,14 @@ def control_loop() -> None:
       annotated = frame.copy()
       annotated = draw_people(annotated, people, locked_target_id, target)
 
-      global aim_mode_note
+      global aim_mode_note, smoothed_offset
       has_person = target is not None
       if target is not None:
-        offset = float(target['offset'])
+        offset = _smooth_offset(float(target['offset']))
         aim_mode_note = str(target.get('aim_mode') or 'body')
         bbox = target['bbox']
       else:
+        smoothed_offset = None
         offset = 0.0
         aim_mode_note = 'lost'
         bbox = None
@@ -1395,8 +1431,8 @@ def control_loop() -> None:
       if people:
         # soft-lock：優先靠近「人剛離開的方位」，不要永遠撿畫面正中央
         ref = float(last_seen_offset)
-        nearest_off = float(
-            min(people, key=lambda p: abs(float(p['offset']) - ref))['offset']
+        nearest_off = _smooth_offset(
+            float(min(people, key=lambda p: abs(float(p['offset']) - ref))['offset'])
         )
       cmd, status, next_forward = decide_command(
           has_person,
