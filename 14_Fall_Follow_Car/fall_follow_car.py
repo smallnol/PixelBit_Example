@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-26-turn-mid'
+APP_VERSION = 'fall-follow-2026-11-29-center-first'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -61,8 +61,14 @@ MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 # --- 跟隨參數 ---
 START_DIST = float(os.getenv('START_DIST', '2.0'))
 STOP_DIST = float(os.getenv('STOP_DIST', '1.8'))
-# 略加大死區：人在畫面中央附近優先走 UWB 前進，避免微偏就大力 L/R 轉丟
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.18'))
+# 置中優先：|offset| 大於 ENTER 才轉向；回到 EXIT 內才允許 UWB 前進（滯回防過衝）
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.22'))
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.10'))
+# 1=畫面右為正；若鏡頭鏡像導致「永遠左轉」可設 OFFSET_SIGN=-1
+OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))
+# 轉向脈衝：短轉 → 停看畫面 → 再決定，避免連續 L/R 轉過頭丟目標
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.22'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.40'))
 UWB_STALE_SECONDS = float(os.getenv('UWB_STALE_SECONDS', '1.0'))
 TOF_STALE_SECONDS = float(os.getenv('TOF_STALE_SECONDS', '1.0'))
 CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.15'))
@@ -78,8 +84,8 @@ HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.60'))
 HSV_REID_SEARCH = float(os.getenv('HSV_REID_SEARCH', '0.72'))
 # track_id 命中時仍做外觀驗證；低於此視為 ID 被對調（交叉／遮擋）
 HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.45'))
-LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '1.0'))
-SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '3.0'))
+LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '1.5'))
+SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '2.5'))
 Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '12.0'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
@@ -134,6 +140,11 @@ search_exhausted = False
 stuck_forward_since: float | None = None
 stuck_dist_ref: float | None = None
 follow_recovery_note = ''
+# 置中滯回＋轉向脈衝（防連續轉向過衝）
+steer_latch: str | None = None  # 'L' | 'R' | None
+turn_pulse_phase = 'burst'  # 'burst' | 'settle'
+turn_pulse_until = 0.0
+turn_pulse_dir: str | None = None
 
 print('正在載入 YOLO-pose...')
 model = YOLO('yolov8n-pose.pt')
@@ -610,10 +621,69 @@ def _apply_front_tof_guard(cmd: str, tof_mm: int, tof_age: float) -> tuple[str, 
   return cmd, ''
 
 
+def _reset_steer_pulse() -> None:
+  global steer_latch, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
+  steer_latch = None
+  turn_pulse_phase = 'burst'
+  turn_pulse_until = 0.0
+  turn_pulse_dir = None
+
+
+def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
+  """人還在畫面：先轉向置中，未置中絕不前進。
+
+  滯回：偏出 CENTER_DEADZONE 才開始轉，回到 CENTER_EXIT 內才結束轉向。
+  脈衝：短轉 + 停看，降低過衝把人轉出畫面。
+  """
+  global steer_latch, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
+
+  enter = max(CENTER_DEADZONE, CENTER_EXIT + 0.02)
+  exit_dz = min(CENTER_EXIT, enter - 0.02)
+
+  if steer_latch == 'L':
+    if offset >= -exit_dz:
+      _reset_steer_pulse()
+      return None, 'centered (exit L hysteresis)'
+    need = 'L'
+  elif steer_latch == 'R':
+    if offset <= exit_dz:
+      _reset_steer_pulse()
+      return None, 'centered (exit R hysteresis)'
+    need = 'R'
+  else:
+    if offset < -enter:
+      steer_latch = 'L'
+      need = 'L'
+    elif offset > enter:
+      steer_latch = 'R'
+      need = 'R'
+    else:
+      return None, 'already centered'
+
+  if turn_pulse_dir != need:
+    turn_pulse_dir = need
+    turn_pulse_phase = 'burst'
+    turn_pulse_until = now + TURN_BURST_SECONDS
+
+  if now >= turn_pulse_until:
+    if turn_pulse_phase == 'burst':
+      turn_pulse_phase = 'settle'
+      turn_pulse_until = now + TURN_SETTLE_SECONDS
+    else:
+      turn_pulse_phase = 'burst'
+      turn_pulse_until = now + TURN_BURST_SECONDS
+
+  if turn_pulse_phase == 'settle':
+    return 'S', f'center-first settle after {need} (offset={offset:+.2f})'
+  return need, f'center-first {need} (offset={offset:+.2f})'
+
+
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
   """目標短暫消失／轉角／遮擋：寬限 → 依最後方位搜 → 自轉 → 逾時停止。
   （僅正前 VL53；搜尋 L/R/Z 不做側／後覆寫）"""
   global target_lost_since, search_spin_since, search_exhausted, follow_recovery_note
+
+  _reset_steer_pulse()
 
   if target_lost_since is None:
     target_lost_since = now
@@ -630,15 +700,17 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     follow_recovery_note = f'lost grace {lost_for:.1f}s hold'
     return 'S', follow_recovery_note, False
 
-  # 情境3／4：先往「最後看到的方位」轉
+  # 情境3／4：明顯偏左／右才往該側找；微偏不瞎轉 L（避免「永遠左轉」）
   bias_for = lost_for - LOST_GRACE_SECONDS
   if bias_for < SEARCH_BIAS_SECONDS:
-    if last_seen_offset < -0.05:
+    if last_seen_offset < -0.15:
       follow_recovery_note = 'search bias L (last offset)'
       return 'L', follow_recovery_note, False
-    if last_seen_offset > 0.05:
+    if last_seen_offset > 0.15:
       follow_recovery_note = 'search bias R (last offset)'
       return 'R', follow_recovery_note, False
+    follow_recovery_note = 'lost near-center: hold before spin'
+    return 'S', follow_recovery_note, False
 
   # 全域自轉；逾時停止（無 AOA；單顆無後方防護）
   if search_spin_since is None:
@@ -710,8 +782,12 @@ def decide_command(
   if now is None:
     now = time.time()
 
+  # 正規化左右（鏡頭鏡像時 OFFSET_SIGN=-1）
+  offset = float(offset) * (OFFSET_SIGN if OFFSET_SIGN != 0 else 1.0)
+
   if fall_emergency:
     follow_recovery_note = ''
+    _reset_steer_pulse()
     return 'X', 'FALL confirmed -> E-STOP', False
 
   if not following:
@@ -720,9 +796,11 @@ def decide_command(
     search_exhausted = False
     stuck_forward_since = None
     follow_recovery_note = ''
+    _reset_steer_pulse()
     return 'S', 'follow OFF (preview)', False
 
   if need_lock:
+    _reset_steer_pulse()
     return 'S', 'follow ON but no TARGET lock', False
 
   dist_ok = distance is not None and dist_age <= UWB_STALE_SECONDS
@@ -733,17 +811,16 @@ def decide_command(
     stuck_dist_ref = None
     return _recover_when_target_lost(now)
 
-  # 重新看到指定人：清搜尋狀態
+  # 重新看到指定人：清搜尋狀態；優先置中，未置中不做直線跟隨
   last_seen_offset = float(offset)
   target_lost_since = None
   search_spin_since = None
   search_exhausted = False
   follow_recovery_note = ''
 
-  if offset < -CENTER_DEADZONE:
-    cmd, status, nxt = 'L', f'turn LEFT (offset={offset:+.2f})', prev_forward
-  elif offset > CENTER_DEADZONE:
-    cmd, status, nxt = 'R', f'turn RIGHT (offset={offset:+.2f})', prev_forward
+  turn_cmd, turn_note = _center_first_turn(offset, now)
+  if turn_cmd is not None:
+    cmd, status, nxt = turn_cmd, turn_note, False
   elif not dist_ok:
     cmd, status, nxt = 'S', 'centered but UWB stale -> stop', False
   else:
