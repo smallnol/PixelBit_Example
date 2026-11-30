@@ -119,7 +119,7 @@ LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'fals
 Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '20.0'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
-AVOID_MM = int(os.getenv('AVOID_MM', '350'))
+AVOID_MM = int(os.getenv('AVOID_MM', '450'))
 TRACKER_CFG = os.getenv('TRACKER_CFG', 'bytetrack.yaml').strip() or 'bytetrack.yaml'
 
 DIST_LINE_RE = re.compile(r'D:\s*([0-9]+(?:\.[0-9]+)?)', re.IGNORECASE)
