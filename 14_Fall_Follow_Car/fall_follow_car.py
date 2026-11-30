@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-line-swap'
+APP_VERSION = 'fall-follow-2026-11-30-pos-sticky'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -717,6 +717,35 @@ def _person_lock_sim(person: dict) -> float:
   )
 
 
+def _pick_spatial_sticky(people: list[dict]) -> dict | None:
+  """微轉模糊常丟 track_id：人還在上次位置附近就立刻黏上，不必重跑辨識等待。"""
+  if not people or locked_target_id is None:
+    return None
+  cands: list[tuple[float, float, dict]] = []
+  for p in people:
+    if p.get('track_id') is None:
+      continue
+    pos_err = abs(float(p['offset']) - float(last_lock_offset))
+    bbox_err = _bbox_center_dist(
+        last_lock_bbox,
+        tuple(p['bbox']) if p.get('bbox') is not None else None,
+    )
+    if pos_err > 0.40 and bbox_err > 0.28:
+      continue
+    sim = _person_lock_sim(p)
+    cands.append((pos_err + 0.55 * bbox_err, sim, p))
+  if not cands:
+    return None
+  cands.sort(key=lambda x: (x[0], -x[1]))
+  # 多個人都近：優先位置最近；若第二名外觀明顯更像才換
+  best_err, best_sim, best_p = cands[0]
+  if len(cands) >= 2:
+    err2, sim2, p2 = cands[1]
+    if err2 - best_err < 0.08 and sim2 >= best_sim + 0.12 and sim2 >= HSV_REID_REACQUIRE:
+      return p2
+  return best_p
+
+
 def _bbox_center_dist(a: tuple[int, int, int, int] | None, b: tuple[int, int, int, int] | None) -> float:
   if a is None or b is None:
     return 1.0
@@ -821,7 +850,25 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         flush=True,
     )
 
-  # ID 暫時消失：寬限內不改認路人（擋住一下先撐住）
+  # ID 暫時消失（微轉模糊常見）：人還在原位置 → 立刻位置黏住，不要每次重辨識
+  sticky = _pick_spatial_sticky(people)
+  if sticky is not None:
+    old = locked_target_id
+    new_id = sticky['track_id']
+    sim = _person_lock_sim(sticky)
+    locked_target_id = new_id
+    if sim >= max(0.20, HSV_REID_REACQUIRE * 0.75) and clothing_hist(sticky) is not None:
+      _set_lock_template(sticky)
+    _remember_lock_pose(sticky)
+    if old != new_id:
+      print(
+          f'📌 位置黏住 ID {old} → {new_id} '
+          f'(off={float(sticky["offset"]):+.2f} sim={sim:.2f})',
+          flush=True,
+      )
+    return sticky, f'pos-sticky {old}->{new_id} sim={sim:.2f}'
+
+  # 附近沒人：寬限內停住等（真的被擋住）
   if lock_miss_since is None:
     lock_miss_since = now
   miss_for = now - lock_miss_since
@@ -1247,42 +1294,54 @@ def decide_command(
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
-    # 指定人被擋住／模糊掉幀：寬限內停住等重認（不搜尋）
-    if lock_miss_since is not None and (now - lock_miss_since) < LOCK_MISS_GRACE_SECONDS:
+    # 真的附近沒人：寬限內停住。人還在附近時 resolve 應已位置黏住，這裡當後備
+    if (
+        lock_miss_since is not None
+        and (now - lock_miss_since) < LOCK_MISS_GRACE_SECONDS
+        and people_visible <= 0
+    ):
       left = LOCK_MISS_GRACE_SECONDS - (now - lock_miss_since)
       follow_recovery_note = f'lock occluded hold {left:.1f}s'
       return 'S', follow_recovery_note, False
-    # 寬限後：黑框內疑似人先 HSV 確認；是指定人才跟，不是則停（pulse 會再轉）
+    # 人還在畫面：位置連續優先，不要每次微轉都重跑指定人確認
     if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
       use_off = None
       use_note = ''
-      # 停看／一般：黑框內且衣物夠像 → 確認指定人
+      near_pos = abs(float(nearest_offset) - float(last_lock_offset)) <= 0.40
       if (
           zone_offset is not None
-          and zone_hsv_sim >= HSV_REID_REACQUIRE
+          and (
+              zone_hsv_sim >= HSV_REID_REACQUIRE
+              or (zone_hsv_sim < 0 and abs(float(zone_offset) - float(last_lock_offset)) <= 0.40)
+              or (
+                  abs(float(zone_offset) - float(last_lock_offset)) <= 0.28
+                  and zone_hsv_sim >= max(0.15, HSV_REID_REACQUIRE * 0.55)
+              )
+          )
       ):
         use_off = float(zone_offset)
-        use_note = f'zone verify sim={zone_hsv_sim:.2f} off={use_off:+.2f}'
-      elif (
-          abs(float(nearest_offset) - float(last_lock_offset)) <= 0.45
-          and nearest_hsv_sim >= HSV_REID_REACQUIRE
-      ):
+        use_note = f'zone keep sim={zone_hsv_sim:.2f} off={use_off:+.2f}'
+      elif near_pos:
+        # 微轉中 ID 跳動：位置連續就繼續跟，不強制 HSV 重認
         use_off = float(nearest_offset)
-        use_note = f'soft-lock hsv={nearest_hsv_sim:.2f} off={use_off:+.2f}'
+        use_note = f'pos-keep hsv={nearest_hsv_sim:.2f} off={use_off:+.2f}'
       else:
-        # 黑框有人但不像指定人 → 不跟；pulse settle 結束後會再轉
-        if zone_offset is not None and zone_hsv_sim >= 0:
+        if (
+            zone_offset is not None
+            and zone_hsv_sim >= 0
+            and zone_hsv_sim < HSV_REID_REACQUIRE
+            and abs(float(zone_offset) - float(last_lock_offset)) > 0.45
+        ):
           follow_recovery_note = (
               f'zone reject sim={zone_hsv_sim:.2f} '
               f'(not target) hold'
           )
-          # 不像指定人：立刻再轉 1 秒（不要死等 settle 結束）
           turn_pulse_phase = 'burst'
           turn_pulse_until = now + max(0.2, TURN_BURST_SECONDS)
           again = turn_pulse_dir or last_center_cmd or 'L'
           turn_pulse_dir = again
           return again, follow_recovery_note + ' → turn again', False
-        follow_recovery_note = 'soft-lock skip (no hsv match)'
+        follow_recovery_note = 'soft-lock skip (far / no match)'
         return _recover_when_target_lost(now)
 
       follow_recovery_note = use_note
