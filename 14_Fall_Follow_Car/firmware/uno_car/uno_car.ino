@@ -36,20 +36,16 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -33;
 
-// F≈70
-// L/R 跟隨置中：人在左→只轉右側輪、左側停；人在右→只轉左側輪、右側停
-//   （避免兩側同向造成「邊轉邊往前衝」）
-// A/D 手動大力轉：外側75/內側-40
-// Z 搜尋自轉要慢，避免鏡頭糊掉找不到人
-const int BASE_FORWARD_SPEED = 70;
+// F=65｜B=60｜L/R 跟隨外側60/內側0｜A/D 手動外側65/內側0｜Z/V 自轉±55
+const int BASE_FORWARD_SPEED = 65;
 const int BASE_REVERSE_SPEED = 60;
 const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
-const int BASE_TURN_SPEED = 60;   // 跟隨置中外側（+5）
+const int BASE_TURN_SPEED = 60;   // 跟隨置中外側
 const int BASE_TURN_INNER = 0;    // 內側停轉
-const int BASE_HARD_TURN_SPEED = 75;
-const int BASE_HARD_TURN_INNER = -40;
-const int BASE_SPIN_SPEED = 68;   // pulse 短轉需夠扭力；手動／搜尋 Z/V 共用
+const int BASE_HARD_TURN_SPEED = 65;  // 手動 A/D 外側
+const int BASE_HARD_TURN_INNER = 0;   // 手動內側停（不再反轉）
+const int BASE_SPIN_SPEED = 55;   // 正轉 Z / 反轉 V
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
 const bool ENABLE_TOF_AVOID = true;
