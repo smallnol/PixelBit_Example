@@ -25,7 +25,8 @@
 【三、協定】
 Pi ← ESP32：D:x.xx 、 O:mm（正前）
 Pi → ESP32 → UNO：F/B/L/R/A/D/Z/S/X
-  F≈70 B≈60｜L/R 置中：外側60／內側0｜A/D 手動 75/-40｜Z±52｜AVOID 450mm
+  F≈70 B≈60｜L/R 置中外側60/內側0｜A/D 75/-40｜Z正轉 V反轉 ±52｜AVOID 450mm
+  丟目標搜尋自轉：轉→停偵測→再轉（非連續轉）
 ESP32 GPIO17 → UNO D10；UNO D11 → ESP32 GPIO16
 
 【四、腳位】

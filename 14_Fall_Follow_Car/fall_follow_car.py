@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-sticky-lock'
+APP_VERSION = 'fall-follow-2026-11-30-spin-pulse'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -123,6 +123,9 @@ LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.35'))
 SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '3.5'))
 LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'false', 'False'}
 Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '20.0'))
+# 搜尋自轉：轉一下（約 30~45°）→ 停偵測 → 再轉（避免鏡頭一直糊）
+SEARCH_SPIN_BURST_SECONDS = float(os.getenv('SEARCH_SPIN_BURST_SECONDS', '1.0'))
+SEARCH_SPIN_SETTLE_SECONDS = float(os.getenv('SEARCH_SPIN_SETTLE_SECONDS', '0.80'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
 AVOID_MM = int(os.getenv('AVOID_MM', '450'))
@@ -173,6 +176,9 @@ last_seen_offset = 0.0
 last_bias_dir: str | None = None  # 'L' | 'R'：人往哪側離開
 target_lost_since: float | None = None
 search_spin_since: float | None = None
+search_spin_phase = 'burst'  # 'burst' | 'settle'
+search_spin_until = 0.0
+search_spin_cmd = 'Z'  # 'Z' 正轉 | 'V' 反轉
 search_exhausted = False
 stuck_forward_since: float | None = None
 stuck_dist_ref: float | None = None
@@ -941,15 +947,26 @@ def _bias_dir_from_last_seen() -> str | None:
   return last_bias_dir
 
 
+def _search_spin_dir_cmd() -> str:
+  """依失去前方位選正轉 Z 或反轉 V。"""
+  bias = _bias_dir_from_last_seen()
+  if bias == 'R':
+    return 'V'
+  return 'Z'
+
+
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """出畫：短寬限 → 往人離開方向小轉 → 仍找不到才自轉。"""
+  """出畫：停 → 往離開方向偏轉 → 脈衝自轉（轉→停偵測→再轉）。"""
   global target_lost_since, search_spin_since, search_exhausted, follow_recovery_note
+  global search_spin_phase, search_spin_until, search_spin_cmd
 
   _reset_steer_pulse()
 
   if target_lost_since is None:
     target_lost_since = now
     search_spin_since = None
+    search_spin_phase = 'burst'
+    search_spin_until = 0.0
 
   if search_exhausted:
     follow_recovery_note = 'search exhausted: hold S (re-acquire or unlock)'
@@ -975,15 +992,38 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
 
   if search_spin_since is None:
     search_spin_since = now
+    search_spin_cmd = _search_spin_dir_cmd()
+    search_spin_phase = 'burst'
+    search_spin_until = now + max(0.2, SEARCH_SPIN_BURST_SECONDS)
+
   spun = now - search_spin_since
   if spun >= Z_TIMEOUT_SECONDS:
     search_exhausted = True
-    follow_recovery_note = f'Z timeout {spun:.0f}s -> S'
+    follow_recovery_note = f'spin timeout {spun:.0f}s -> S'
     print(f'⚠️ {follow_recovery_note}', flush=True)
     return 'S', follow_recovery_note, False
 
-  follow_recovery_note = f'search spin {spun:.1f}s after bias (find person)'
-  return 'Z', follow_recovery_note, False
+  if now >= search_spin_until:
+    if search_spin_phase == 'burst':
+      search_spin_phase = 'settle'
+      search_spin_until = now + max(0.2, SEARCH_SPIN_SETTLE_SECONDS)
+    else:
+      search_spin_phase = 'burst'
+      search_spin_until = now + max(0.2, SEARCH_SPIN_BURST_SECONDS)
+
+  if search_spin_phase == 'settle':
+    left = max(0.0, search_spin_until - now)
+    follow_recovery_note = (
+        f'search settle {left:.1f}s detect after {search_spin_cmd} '
+        f'({spun:.1f}s)'
+    )
+    return 'S', follow_recovery_note, False
+
+  follow_recovery_note = (
+      f'search spin-{search_spin_cmd} burst '
+      f'{max(0.0, search_spin_until - now):.1f}s ({spun:.1f}s)'
+  )
+  return search_spin_cmd, follow_recovery_note, False
 
 
 def _stuck_recover(
@@ -1170,7 +1210,7 @@ def decide_command(
     follow_recovery_note = gnote
   cmd = guarded
   if cmd != 'F':
-    nxt = False if cmd in {'S', 'X', 'Z'} else prev_forward
+    nxt = False if cmd in {'S', 'X', 'Z', 'V'} else prev_forward
 
   stuck_cmd, snote = _stuck_recover(cmd, distance, dist_ok, now)
   if snote:
@@ -1365,7 +1405,7 @@ def draw_hud(
   fall_zh = '跌倒偵測' if detecting else ''
   cmd_map = {
       'F': '前進', 'B': '倒退', 'L': '微左', 'R': '微右',
-      'A': '左轉', 'D': '右轉', 'Z': '搜尋', 'S': '停止', 'X': '急停',
+      'A': '左轉', 'D': '右轉', 'Z': '正轉', 'V': '反轉', 'S': '停止', 'X': '急停',
   }
   cmd_zh = cmd_map.get(cmd, cmd)
   parts = [follow_zh]
@@ -1542,7 +1582,7 @@ def control_loop() -> None:
           people_visible=len(people),
           nearest_offset=nearest_off,
       )
-      if following and cmd in {'L', 'R', 'Z'}:
+      if following and cmd in {'L', 'R', 'Z', 'V'}:
         print(
             f'🧭 cmd={cmd} off={offset:+.2f} nearest={nearest_off:+.2f} '
             f'lock={has_person} people={len(people)} | {status}',
@@ -1572,7 +1612,7 @@ def control_loop() -> None:
         next_forward = False
       elif following:
         motor.send(cmd)
-      elif man_cmd and now <= man_until and man_cmd in {'F', 'B', 'L', 'R', 'A', 'D', 'S', 'X', 'Z'}:
+      elif man_cmd and now <= man_until and man_cmd in {'F', 'B', 'L', 'R', 'A', 'D', 'S', 'X', 'Z', 'V'}:
         motor.send(cmd, force=True)
         if man_cmd in {'S', 'X'}:
           next_forward = False
@@ -1807,9 +1847,9 @@ INDEX_HTML = """
             <button id="btnL" class="accent" data-hold="A">左轉</button>
             <button id="btnS" class="ghost" onclick="tap('S')">停止</button>
             <button id="btnR" class="accent" data-hold="D">右轉</button>
-            <button id="btnZ" class="accent" data-hold="Z">自轉</button>
+            <button id="btnZ" class="accent" data-hold="Z">正轉</button>
             <button id="btnB" class="ghost" data-hold="B">倒退</button>
-            <span class="spacer"></span>
+            <button id="btnV" class="accent" data-hold="V">反轉</button>
             <button class="off" onclick="tap('X')">緊急煞停</button>
             <span class="spacer"></span>
           </div>
@@ -1851,7 +1891,7 @@ INDEX_HTML = """
   </main>
   <script>
     const AVOID = {{ avoid }};
-    const CMD_ZH = {F:'前進', B:'倒退', L:'微左', R:'微右', A:'左轉', D:'右轉', Z:'自轉', S:'停止', X:'緊急煞停'};
+    const CMD_ZH = {F:'前進', B:'倒退', L:'微左', R:'微右', A:'左轉', D:'右轉', Z:'正轉', V:'反轉', S:'停止', X:'緊急煞停'};
     let holdTimer = null;
     let following = false;
 
@@ -1902,7 +1942,7 @@ INDEX_HTML = """
     });
     function setManualEnabled(on) {
       following = on;
-      ['btnF','btnB','btnL','btnR','btnZ'].forEach(id => {
+      ['btnF','btnB','btnL','btnR','btnZ','btnV'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = on;
       });
@@ -2128,7 +2168,7 @@ def api_manual_cmd():
   global manual_cmd, manual_cmd_until
   data = request.get_json(silent=True) or {}
   cmd = str(data.get('cmd', 'S')).upper()[:1]
-  if cmd not in {'F', 'B', 'L', 'R', 'A', 'D', 'Z', 'S', 'X'}:
+  if cmd not in {'F', 'B', 'L', 'R', 'A', 'D', 'Z', 'V', 'S', 'X'}:
     return jsonify({'ok': False, 'error': 'invalid cmd'}), 400
   hold_ms = float(data.get('hold_ms', 300))
   hold_ms = max(80.0, min(hold_ms, 2000.0))

@@ -4,7 +4,7 @@
  * ※ 2026-11-25：改為僅 1 顆正前 VL53（不再用左前／右前／正後）。
  *
  * 接線：
- *   ESP32 GPIO17 (TX2) → UNO D10（SoftwareSerial RX，收 F/B/L/R/A/D/Z/S/X）
+ *   ESP32 GPIO17 (TX2) → UNO D10（SoftwareSerial RX，收 F/B/L/R/A/D/Z/V/S/X）
  *   UNO D11 (SoftSerial TX) → ESP32 GPIO16（回傳 O:mm）
  *   GND 共地
  *
@@ -78,7 +78,8 @@ enum Cmd : char {
   CMD_RIGHT = 'R',
   CMD_HARD_LEFT = 'A',
   CMD_HARD_RIGHT = 'D',
-  CMD_SPIN = 'Z',
+  CMD_SPIN = 'Z',      // 正轉
+  CMD_SPIN_REV = 'V',  // 反轉
   CMD_STOP = 'S',
   CMD_BRAKE = 'X',
 };
@@ -182,6 +183,10 @@ void cmdToTargets(char cmd, int &L, int &R) {
       L = -BASE_SPIN_SPEED;
       R = BASE_SPIN_SPEED;
       break;
+    case CMD_SPIN_REV:
+      L = BASE_SPIN_SPEED;
+      R = -BASE_SPIN_SPEED;
+      break;
     case CMD_BRAKE:
     case CMD_STOP:
     default:
@@ -210,7 +215,7 @@ void softApplyTargets(bool force) {
     step = 8;   // 慢爬升，置中較穩
   } else if (activeCmd == CMD_HARD_LEFT || activeCmd == CMD_HARD_RIGHT) {
     step = 14;
-  } else if (activeCmd == CMD_SPIN) {
+  } else if (activeCmd == CMD_SPIN || activeCmd == CMD_SPIN_REV) {
     step = 6;   // 自轉更慢，鏡頭較不糊
   }
   int desireL = tgtLeft;
@@ -257,7 +262,7 @@ void setActiveCommand(char cmd, bool force) {
   if (force && (activeCmd == CMD_STOP || activeCmd == CMD_BRAKE) &&
       (cmd == CMD_FORWARD || cmd == CMD_REVERSE || cmd == CMD_LEFT ||
        cmd == CMD_RIGHT || cmd == CMD_HARD_LEFT || cmd == CMD_HARD_RIGHT ||
-       cmd == CMD_SPIN)) {
+       cmd == CMD_SPIN || cmd == CMD_SPIN_REV)) {
     clearMotorFaults();
     Serial.println(F("cleared OCP before move"));
   }
@@ -274,7 +279,7 @@ void setActiveCommand(char cmd, bool force) {
 bool isValidCmd(char c) {
   return c == CMD_FORWARD || c == CMD_REVERSE || c == CMD_LEFT || c == CMD_RIGHT ||
          c == CMD_HARD_LEFT || c == CMD_HARD_RIGHT ||
-         c == CMD_SPIN || c == CMD_STOP || c == CMD_BRAKE;
+         c == CMD_SPIN || c == CMD_SPIN_REV || c == CMD_STOP || c == CMD_BRAKE;
 }
 
 uint16_t readTofMm() {
@@ -412,7 +417,7 @@ void setup() {
   requestedCmd = CMD_STOP;
   lastCmdTime = millis();
 
-  Serial.print(F("命令 F/B/L/R/A/D/Z/S/X｜O:正前mm｜AVOID "));
+  Serial.print(F("命令 F/B/L/R/A/D/Z/V/S/X｜O:正前mm｜AVOID "));
   Serial.print(AVOID_MM);
   Serial.print(F("｜offset "));
   Serial.print(TOF_OFFSET_MM);
@@ -451,7 +456,7 @@ void loop() {
 
   if (activeCmd == CMD_FORWARD || activeCmd == CMD_REVERSE || activeCmd == CMD_LEFT ||
       activeCmd == CMD_RIGHT || activeCmd == CMD_HARD_LEFT || activeCmd == CMD_HARD_RIGHT ||
-      activeCmd == CMD_SPIN) {
+      activeCmd == CMD_SPIN || activeCmd == CMD_SPIN_REV) {
     if (millis() - lastApplyTime >= CMD_REFRESH_MS) {
       softApplyTargets(true);
     }
