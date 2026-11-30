@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-feet-hold'
+APP_VERSION = 'fall-follow-2026-11-30-lost-bias'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -60,8 +60,8 @@ MOTOR_BAUD = int(
 MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 
 # --- 跟隨參數 ---
-START_DIST = float(os.getenv('START_DIST', '2.5'))
-STOP_DIST = float(os.getenv('STOP_DIST', '2.4'))
+START_DIST = float(os.getenv('START_DIST', '2.7'))
+STOP_DIST = float(os.getenv('STOP_DIST', '2.5'))
 # UWB 若偏大（實際更近），設負值校正，例如 -0.8
 UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
 # 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
@@ -131,12 +131,13 @@ if _hsv_search_legacy:
   except ValueError:
     pass
 LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.35'))
-# 遺失後「一定」先往離開方向微轉，再自轉（bias_dir 不可為空而跳過）
-SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '2.5'))
+# 丟失目標：往最後方向 L/R 微轉（不自轉）；轉→停看骨架→確認指定人
+SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '8.0'))
+LOST_BIAS_BURST_SECONDS = float(os.getenv('LOST_BIAS_BURST_SECONDS', '1.0'))
+LOST_BIAS_SETTLE_SECONDS = float(os.getenv('LOST_BIAS_SETTLE_SECONDS', '1.0'))
 LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'false', 'False'}
-# 搜尋自轉總時長（過長會轉 180° 往後看）
+# （舊自轉參數保留相容，預設不再用於丟失搜尋）
 Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '5.0'))
-# 搜尋自轉：短 burst → 停偵測；中途改反方向
 SEARCH_SPIN_BURST_SECONDS = float(os.getenv('SEARCH_SPIN_BURST_SECONDS', '1.0'))
 SEARCH_SPIN_SETTLE_SECONDS = float(os.getenv('SEARCH_SPIN_SETTLE_SECONDS', '0.70'))
 SEARCH_SPIN_FLIP_SECONDS = float(os.getenv('SEARCH_SPIN_FLIP_SECONDS', '2.2'))
@@ -1145,48 +1146,70 @@ def _search_spin_dir_cmd(now: float | None = None) -> str:
 
 
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """目標丟失：一般停住；若是腳／下半身出畫 → 往離開方向微轉一陣。"""
+  """目標丟失：往最後偵測方向 L/R 微轉（不自轉）；轉→停看→再轉。"""
   global target_lost_since, follow_recovery_note, search_spin_since, search_bias_cmd
-  global feet_exit_dir
+  global feet_exit_dir, search_spin_phase, search_spin_until, search_exhausted
 
   _reset_steer_pulse()
   if target_lost_since is None:
     target_lost_since = now
-    search_spin_since = None
-    # 腳出畫：鎖離開方向；否則不搜尋
-    if last_aim_lower or feet_exit_dir in {'L', 'R'}:
-      search_bias_cmd = feet_exit_dir or _bias_dir_from_last_seen(now)
-      feet_exit_dir = search_bias_cmd
-      print(
-          f'👟 feet/lower left frame → micro-turn {search_bias_cmd} '
-          f'(off={last_seen_offset:+.2f})',
-          flush=True,
-      )
-    else:
-      search_bias_cmd = None
-      print(
-          f'🛑 target lost → hold S '
-          f'(off={last_seen_offset:+.2f} side={person_clear_side})',
-          flush=True,
-      )
+    search_spin_since = now
+    search_exhausted = False
+    # 優先腳離開方向，否則最後看到的左右
+    search_bias_cmd = (
+        feet_exit_dir
+        if feet_exit_dir in {'L', 'R'}
+        else _bias_dir_from_last_seen(now)
+    )
+    if search_bias_cmd not in {'L', 'R'}:
+      search_bias_cmd = 'L'
+    search_spin_phase = 'burst'
+    search_spin_until = now + max(0.2, LOST_BIAS_BURST_SECONDS)
+    print(
+        f'🔎 lost → micro-bias {search_bias_cmd} '
+        f'(off={last_seen_offset:+.2f} feet={last_aim_lower})',
+        flush=True,
+    )
+
+  if search_exhausted:
+    follow_recovery_note = 'lost bias done: hold S'
+    return 'S', follow_recovery_note, False
 
   lost_for = now - target_lost_since
   if lost_for < LOST_GRACE_SECONDS:
     follow_recovery_note = f'lost grace {lost_for:.1f}s hold'
     return 'S', follow_recovery_note, False
 
-  # 腳出畫：與跟隨相同的 L/R 微轉，朝離開方向轉一小段
-  if search_bias_cmd in {'L', 'R'}:
-    after = lost_for - LOST_GRACE_SECONDS
-    if after < max(0.3, FEET_EXIT_BIAS_SECONDS):
-      follow_recovery_note = (
-          f'feet-exit bias {search_bias_cmd} '
-          f'{after:.1f}/{FEET_EXIT_BIAS_SECONDS:.1f}s'
-      )
-      return search_bias_cmd, follow_recovery_note, False
+  after = lost_for - LOST_GRACE_SECONDS
+  bias_window = max(FEET_EXIT_BIAS_SECONDS, SEARCH_BIAS_SECONDS)
+  if after >= bias_window:
+    search_exhausted = True
+    follow_recovery_note = f'lost bias timeout {after:.0f}s → S'
+    print(f'⚠️ {follow_recovery_note}', flush=True)
+    return 'S', follow_recovery_note, False
 
-  follow_recovery_note = 'target lost: hold S (no search spin)'
-  return 'S', follow_recovery_note, False
+  # 與跟隨相同：轉 1s → 停 1s 看骨架（停看時由 soft-lock／HSV 確認指定人）
+  if now >= search_spin_until:
+    if search_spin_phase == 'burst':
+      search_spin_phase = 'settle'
+      search_spin_until = now + max(0.2, LOST_BIAS_SETTLE_SECONDS)
+    else:
+      search_spin_phase = 'burst'
+      search_spin_until = now + max(0.2, LOST_BIAS_BURST_SECONDS)
+
+  if search_spin_phase == 'settle':
+    left = max(0.0, search_spin_until - now)
+    follow_recovery_note = (
+        f'lost settle {left:.1f}s look-skel after {search_bias_cmd} '
+        f'({after:.1f}s)'
+    )
+    return 'S', follow_recovery_note, False
+
+  follow_recovery_note = (
+      f'lost bias {search_bias_cmd} '
+      f'{max(0.0, search_spin_until - now):.1f}s ({after:.1f}s)'
+  )
+  return search_bias_cmd, follow_recovery_note, False
 
 
 def _stuck_recover(
@@ -1346,45 +1369,30 @@ def decide_command(
       left = LOCK_MISS_GRACE_SECONDS - (now - lock_miss_since)
       follow_recovery_note = f'lock occluded hold {left:.1f}s'
       return 'S', follow_recovery_note, False
-    # 人還在畫面：位置連續優先，不要每次微轉都重跑指定人確認
+    # 畫面有骨架：先確認是不是指定人；不是就繼續往最後方向微轉
     if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
       use_off = None
       use_note = ''
+      lost_searching = target_lost_since is not None
       near_pos = abs(float(nearest_offset) - float(last_lock_offset)) <= 0.40
-      if (
-          zone_offset is not None
-          and (
-              zone_hsv_sim >= HSV_REID_REACQUIRE
-              or (zone_hsv_sim < 0 and abs(float(zone_offset) - float(last_lock_offset)) <= 0.40)
-              or (
-                  abs(float(zone_offset) - float(last_lock_offset)) <= 0.28
-                  and zone_hsv_sim >= max(0.15, HSV_REID_REACQUIRE * 0.55)
-              )
-          )
-      ):
+      hsv_ok_zone = zone_offset is not None and zone_hsv_sim >= HSV_REID_REACQUIRE
+      hsv_ok_near = nearest_hsv_sim >= HSV_REID_REACQUIRE
+      if hsv_ok_zone:
         use_off = float(zone_offset)
-        use_note = f'zone keep sim={zone_hsv_sim:.2f} off={use_off:+.2f}'
-      elif near_pos:
-        # 微轉中 ID 跳動：位置連續就繼續跟，不強制 HSV 重認
+        use_note = f'verify target sim={zone_hsv_sim:.2f} off={use_off:+.2f}'
+      elif hsv_ok_near:
+        use_off = float(nearest_offset)
+        use_note = f'verify target sim={nearest_hsv_sim:.2f} off={use_off:+.2f}'
+      elif near_pos and not lost_searching:
+        # 尚未進入「丟失搜尋」：微轉中 ID 跳動可用位置連續
         use_off = float(nearest_offset)
         use_note = f'pos-keep hsv={nearest_hsv_sim:.2f} off={use_off:+.2f}'
       else:
-        if (
-            zone_offset is not None
-            and zone_hsv_sim >= 0
-            and zone_hsv_sim < HSV_REID_REACQUIRE
-            and abs(float(zone_offset) - float(last_lock_offset)) > 0.45
-        ):
-          follow_recovery_note = (
-              f'zone reject sim={zone_hsv_sim:.2f} '
-              f'(not target) hold'
-          )
-          turn_pulse_phase = 'burst'
-          turn_pulse_until = now + max(0.2, TURN_BURST_SECONDS)
-          again = turn_pulse_dir or last_center_cmd or 'L'
-          turn_pulse_dir = again
-          return again, follow_recovery_note + ' → turn again', False
-        follow_recovery_note = 'soft-lock skip (far / no match)'
+        # 有人體但不是指定人（或丟失搜尋中不夠像）→ 繼續微轉
+        follow_recovery_note = (
+            f'skel not-target z={zone_hsv_sim:.2f} n={nearest_hsv_sim:.2f} '
+            f'→ keep bias'
+        )
         return _recover_when_target_lost(now)
 
       follow_recovery_note = use_note
