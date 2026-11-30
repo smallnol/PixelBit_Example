@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-lost-stop'
+APP_VERSION = 'fall-follow-2026-11-30-zone-turn'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -75,7 +75,7 @@ FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
 FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
 # 平滑太重會讓過衝後 last_seen 還停在舊側
 OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.35'))
-# continuous 單次最長轉多久就強制停看
+# （舊）秒數切段已不用：continuous 改看人是否進黑線死區才停轉
 CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '1.20'))
 CONT_SETTLE_SECONDS = float(os.getenv('CONT_SETTLE_SECONDS', '0.35'))
 # 判定指定人在左／右：|offset| 超過此值算「明確在該側」
@@ -941,23 +941,9 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
   last_turn_cmd_at = now
   last_center_cmd = need
 
-  # continuous：單次轉太久先停看，降低過衝到另一邊
+  # continuous：不數秒，人進黑線／EXIT 停轉帶才停（上面已判斷）
   if TURN_MODE != 'pulse':
-    if turn_pulse_dir != need:
-      turn_pulse_dir = need
-      turn_pulse_phase = 'burst'
-      turn_pulse_until = now + max(0.15, CONT_TURN_MAX_SECONDS)
-    if now >= turn_pulse_until:
-      if turn_pulse_phase == 'burst':
-        turn_pulse_phase = 'settle'
-        turn_pulse_until = now + max(0.15, CONT_SETTLE_SECONDS)
-      else:
-        turn_pulse_phase = 'burst'
-        turn_pulse_until = now + max(0.15, CONT_TURN_MAX_SECONDS)
-        steer_latch_since = now
-    if turn_pulse_phase == 'settle':
-      return 'S', f'center-first {need} cont-settle off={offset:+.2f}'
-    return need, f'center-first {need} cont aim={aim_mode_note} off={offset:+.2f}'
+    return need, f'center-first {need} zone aim={aim_mode_note} off={offset:+.2f}'
 
   if turn_pulse_dir != need:
     turn_pulse_dir = need

@@ -36,12 +36,12 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -33;
 
-// F=65｜B=60｜L/R 跟隨外側60/內側0｜A/D 手動外側65/內側0｜Z/V 自轉±62
+// F=65｜B=60｜L/R 跟隨外側50/內側0｜A/D 手動外側65/內側0｜Z/V 自轉±62
 const int BASE_FORWARD_SPEED = 65;
 const int BASE_REVERSE_SPEED = 60;
 const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
-const int BASE_TURN_SPEED = 60;   // 跟隨置中外側
+const int BASE_TURN_SPEED = 50;   // 跟隨置中外側（微轉）
 const int BASE_TURN_INNER = 0;    // 內側停轉
 const int BASE_HARD_TURN_SPEED = 65;  // 手動 A/D 外側
 const int BASE_HARD_TURN_INNER = 0;   // 手動內側停（不再反轉）
