@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-bias-first'
+APP_VERSION = 'fall-follow-2026-11-30-exit-side'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -75,9 +75,11 @@ FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
 FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
 # 平滑太重會讓過衝後 last_seen 還停在舊側
 OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.35'))
-# continuous 單次最長轉多久就強制停看（太短會「根本沒轉」）
-CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '1.20'))
+# continuous 單次最長轉多久就強制停看
+CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '0.80'))
 CONT_SETTLE_SECONDS = float(os.getenv('CONT_SETTLE_SECONDS', '0.35'))
+# 判定指定人在左／右：|offset| 超過此值算「明確在該側」
+EXIT_SIDE_ENTER = float(os.getenv('EXIT_SIDE_ENTER', '0.16'))
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
     'false',
@@ -182,6 +184,9 @@ manual_cmd_until = 0.0
 last_seen_offset = 0.0
 last_bias_dir: str | None = None  # 'L' | 'R'：人往哪側離開
 last_center_cmd: str | None = None  # 最近一次置中 L/R（判過衝用）
+# 指定人明確在左／右；若之後沒回中間就出畫 → 判定往該側離開
+person_clear_side: str | None = None  # 'L' | 'R'
+person_recentered = True  # 自上次明確偏左／右後，是否曾回到中間
 offset_history: deque[tuple[float, float]] = deque(maxlen=40)
 target_lost_since: float | None = None
 search_spin_since: float | None = None
@@ -966,10 +971,42 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
   return need, f'center-first {need} pulse aim={aim_mode_note} off={offset:+.2f}'
 
 
+def _update_person_exit_side(offset: float) -> None:
+  """追蹤指定人在畫面左／右；回中間會標記 recentered。"""
+  global person_clear_side, person_recentered, last_bias_dir
+  enter = max(0.08, abs(EXIT_SIDE_ENTER))
+  # 回中間（用 EXIT 內層，表示已置中過）
+  if abs(offset) <= max(0.06, abs(CENTER_EXIT) * 0.85):
+    person_recentered = True
+    return
+  if offset <= -enter:
+    person_clear_side = 'L'
+    person_recentered = False
+    last_bias_dir = 'L'
+  elif offset >= enter:
+    person_clear_side = 'R'
+    person_recentered = False
+    last_bias_dir = 'R'
+
+
 def _bias_dir_from_last_seen(now: float | None = None) -> str:
-  """失去目標時決定搜尋側：永遠回傳 L 或 R（不可 None，否則會跳過微轉直接自轉）。"""
+  """失去目標時決定搜尋側：永遠回傳 L 或 R。
+
+  優先：指定人曾明確在右／左，且之後沒回到中間就出畫 → 判定往該側離開。
+  """
   if now is None:
     now = time.time()
+
+  # 1) 人在右側（或左側）走出畫面、沒回中間 → 直接判該側
+  if person_clear_side in {'L', 'R'} and not person_recentered:
+    return person_clear_side
+
+  # 2) 最後位置仍明顯偏左／右
+  if last_seen_offset <= -EXIT_SIDE_ENTER:
+    return 'L'
+  if last_seen_offset >= EXIT_SIDE_ENTER:
+    return 'R'
+
   recent = [o for t, o in offset_history if (now - t) <= 0.7]
   if len(recent) >= 2:
     first_side = None
@@ -984,11 +1021,9 @@ def _bias_dir_from_last_seen(now: float | None = None) -> str:
       if first_side is None:
         first_side = side
       last_side = side
-    # 過衝穿越中央：信「新側」
     if first_side and last_side and first_side != last_side:
       return last_side
     delta = recent[-1] - recent[0]
-    # 正在往右對齊但 offset 往左移 → 過衝，改往左找
     if (
         last_center_cmd == 'R'
         and (now - last_turn_cmd_at) < 2.0
@@ -1002,17 +1037,13 @@ def _bias_dir_from_last_seen(now: float | None = None) -> str:
     ):
       return 'R'
 
-  # 明顯在邊緣：直接信最後位置
-  if last_seen_offset < -0.12:
-    return 'L'
-  if last_seen_offset > 0.12:
-    return 'R'
-
-  # 剛在置中轉向且最後位置含糊 → 多半已過衝到對面
-  if last_center_cmd in {'L', 'R'} and (now - last_turn_cmd_at) < 2.5:
+  # 3) 剛置中過衝：含糊位置時往轉向反側找
+  if person_recentered and last_center_cmd in {'L', 'R'} and (now - last_turn_cmd_at) < 2.5:
     if abs(last_seen_offset) < 0.35:
       return 'L' if last_center_cmd == 'R' else 'R'
 
+  if person_clear_side in {'L', 'R'}:
+    return person_clear_side
   if last_seen_offset < -0.02:
     return 'L'
   if last_seen_offset > 0.02:
@@ -1051,7 +1082,8 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
       search_bias_cmd = _bias_dir_from_last_seen(now)
     print(
         f'🔎 lost → bias lock {search_bias_cmd} '
-        f'off={last_seen_offset:+.2f} turn={last_center_cmd}',
+        f'off={last_seen_offset:+.2f} side={person_clear_side} '
+        f'recentered={person_recentered} turn={last_center_cmd}',
         flush=True,
     )
 
@@ -1230,6 +1262,7 @@ def decide_command(
   global last_seen_offset, last_bias_dir, target_lost_since, search_spin_since
   global search_exhausted, stuck_forward_since, stuck_dist_ref, follow_recovery_note
   global follow_engage_at, search_bias_cmd, search_spin_flipped
+  global person_clear_side, person_recentered
 
   if now is None:
     now = time.time()
@@ -1293,10 +1326,7 @@ def decide_command(
       follow_recovery_note = f'soft-lock near last lock off={nearest_offset:+.2f}'
       last_seen_offset = float(nearest_offset)
       offset_history.append((now, last_seen_offset))
-      if nearest_offset < -0.06:
-        last_bias_dir = 'L'
-      elif nearest_offset > 0.06:
-        last_bias_dir = 'R'
+      _update_person_exit_side(last_seen_offset)
       # soft-lock 成功跟回 → 清搜尋狀態
       target_lost_since = None
       search_spin_since = None
@@ -1312,10 +1342,7 @@ def decide_command(
   else:
     last_seen_offset = float(offset)
     offset_history.append((now, last_seen_offset))
-    if offset < -0.06:
-      last_bias_dir = 'L'
-    elif offset > 0.06:
-      last_bias_dir = 'R'
+    _update_person_exit_side(last_seen_offset)
     target_lost_since = None
     search_spin_since = None
     search_bias_cmd = None
@@ -2269,6 +2296,7 @@ def api_unlock_target():
   global target_lost_since, search_spin_since, search_exhausted, search_bias_cmd
   global stuck_forward_since, stuck_dist_ref, follow_recovery_note
   global lock_miss_since, last_lock_offset, last_lock_bbox
+  global person_clear_side, person_recentered
   with state_lock:
     locked_target_id = None
     locked_target_hist = None
@@ -2284,6 +2312,8 @@ def api_unlock_target():
     lock_miss_since = None
     last_lock_offset = 0.0
     last_lock_bbox = None
+    person_clear_side = None
+    person_recentered = True
   _reset_steer_pulse()
   print('🔓 已解除目標鎖定', flush=True)
   return jsonify({'ok': True, 'locked_target_id': None})
