@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-spin-kick'
+APP_VERSION = 'fall-follow-2026-11-30-turn-cont'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -79,8 +79,8 @@ SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in
     'False',
 }
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-# pulse：短轉→停看→再微調，減少連續轉過頭左右晃
-TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
+# continuous：持續 L/R 直到進死區；pulse：短轉→停看→再微調
+TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
 TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.16'))
 TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.45'))
 STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.12'))
