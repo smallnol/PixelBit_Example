@@ -107,7 +107,7 @@ python3 fall_follow_car.py
 便宜模組常有約 ±2cm 固定偏差。UNO 內常數：
 
 ```cpp
-const int16_t TOF_OFFSET_MM = -22;  // 實際 ≈ 讀值 + offset
+const int16_t TOF_OFFSET_MM = -33;  // 實際 ≈ 讀值 + offset
 ```
 
 尺量實際 150mm、序列約 172 → 設 `-22` 後重燒；再測一次微調。

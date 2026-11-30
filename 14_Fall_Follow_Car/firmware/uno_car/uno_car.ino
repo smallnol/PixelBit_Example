@@ -31,9 +31,9 @@ const unsigned long SOFT_RAMP_MS = 30;
 const uint16_t AVOID_MM = 250;
 const uint16_t TOF_FAIL_MM = 8190;
 // 距離校正：實際 ≈ 讀值 + TOF_OFFSET_MM
-// 例：尺量 150mm、序列 171~174 → 偏高約 22mm → 設 -22
+// 原 -22；實測又偏高約 11mm → 再減 11 → -33
 // 改完請重燒 UNO；再尺量一次微調
-const int16_t TOF_OFFSET_MM = -22;
+const int16_t TOF_OFFSET_MM = -33;
 
 // F≈70
 // L/R 跟隨置中：人在左→只轉右側輪、左側停；人在右→只轉左側輪、右側停
