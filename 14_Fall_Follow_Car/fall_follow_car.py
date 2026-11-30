@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-spin-pulse'
+APP_VERSION = 'fall-follow-2026-11-30-spin-kick'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -124,8 +124,9 @@ SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '3.5'))
 LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'false', 'False'}
 Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '20.0'))
 # 搜尋自轉：轉一下（約 30~45°）→ 停偵測 → 再轉（避免鏡頭一直糊）
-SEARCH_SPIN_BURST_SECONDS = float(os.getenv('SEARCH_SPIN_BURST_SECONDS', '1.0'))
-SEARCH_SPIN_SETTLE_SECONDS = float(os.getenv('SEARCH_SPIN_SETTLE_SECONDS', '0.80'))
+# burst 太短 + UNO 軟爬升會「轉不動」→ 預設加長
+SEARCH_SPIN_BURST_SECONDS = float(os.getenv('SEARCH_SPIN_BURST_SECONDS', '2.2'))
+SEARCH_SPIN_SETTLE_SECONDS = float(os.getenv('SEARCH_SPIN_SETTLE_SECONDS', '0.70'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
 AVOID_MM = int(os.getenv('AVOID_MM', '450'))
@@ -1611,7 +1612,8 @@ def control_loop() -> None:
         motor.send('X', force=True)
         next_forward = False
       elif following:
-        motor.send(cmd)
+        # Z/V pulse 短促：force 確保每幀都送，不被節流吃掉
+        motor.send(cmd, force=(cmd in {'Z', 'V', 'S', 'X'}))
       elif man_cmd and now <= man_until and man_cmd in {'F', 'B', 'L', 'R', 'A', 'D', 'S', 'X', 'Z', 'V'}:
         motor.send(cmd, force=True)
         if man_cmd in {'S', 'X'}:

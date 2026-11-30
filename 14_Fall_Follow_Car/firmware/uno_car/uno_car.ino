@@ -49,7 +49,7 @@ const int BASE_TURN_SPEED = 60;   // 跟隨置中外側（+5）
 const int BASE_TURN_INNER = 0;    // 內側停轉
 const int BASE_HARD_TURN_SPEED = 75;
 const int BASE_HARD_TURN_INNER = -40;
-const int BASE_SPIN_SPEED = 52;   // 手動／搜尋自轉同一 Z（再+10）
+const int BASE_SPIN_SPEED = 68;   // pulse 短轉需夠扭力；手動／搜尋 Z/V 共用
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
 const bool ENABLE_TOF_AVOID = true;
@@ -216,7 +216,7 @@ void softApplyTargets(bool force) {
   } else if (activeCmd == CMD_HARD_LEFT || activeCmd == CMD_HARD_RIGHT) {
     step = 14;
   } else if (activeCmd == CMD_SPIN || activeCmd == CMD_SPIN_REV) {
-    step = 6;   // 自轉更慢，鏡頭較不糊
+    step = 18;  // pulse 短轉要快爬升，否則轉不動就進 settle
   }
   int desireL = tgtLeft;
   int desireR = tgtRight;
@@ -269,6 +269,16 @@ void setActiveCommand(char cmd, bool force) {
 
   activeCmd = cmd;
   cmdToTargets(cmd, tgtLeft, tgtRight);
+  // 自轉：直接到位（pulse 短轉若軟爬升會轉不動）
+  if (cmd == CMD_SPIN || cmd == CMD_SPIN_REV) {
+    setLeftMotors(tgtLeft);
+    setRightMotors(tgtRight);
+    curLeft = tgtLeft;
+    curRight = tgtRight;
+    lastApplyTime = millis();
+    lastRampTime = millis();
+    return;
+  }
   if (cmd == CMD_STOP) {
     softApplyTargets(true);
   } else if (force) {
