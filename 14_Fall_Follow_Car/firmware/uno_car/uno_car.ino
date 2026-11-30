@@ -49,7 +49,7 @@ const int BASE_TURN_SPEED = 60;   // 跟隨置中外側（+5）
 const int BASE_TURN_INNER = 0;    // 內側停轉
 const int BASE_HARD_TURN_SPEED = 75;
 const int BASE_HARD_TURN_INNER = -40;
-const int BASE_SPIN_SPEED = 42;   // 手動／搜尋自轉（+10）
+const int BASE_SPIN_SPEED = 52;   // 手動／搜尋自轉同一 Z（再+10）
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
 const bool ENABLE_TOF_AVOID = true;

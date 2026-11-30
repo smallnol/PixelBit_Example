@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-center-slow'
+APP_VERSION = 'fall-follow-2026-11-30-wider-center'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -65,13 +65,13 @@ STOP_DIST = float(os.getenv('STOP_DIST', '2.8'))
 UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
 # 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
 FOLLOW_TOF_STOP_MM = int(os.getenv('FOLLOW_TOF_STOP_MM', '1600'))
-# ===== 置中優先：人在畫面內先慢速差速轉到中央，再談前進 =====
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.22'))  # 偏出此值開始慢轉
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.12'))  # 回到此內停轉
-FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.16'))
-# 腳瞄準時死區略放寬（換腳晃動），但仍要能置中
-FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.25'))
-FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.35'))
+# ===== 置中優先：人在畫面內先慢速轉到中央，再談前進 =====
+# 黑線＝DEADZONE（偏出才開始轉）；內層灰線＝EXIT（進入就停轉，防過衝左右晃）
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.38'))  # 黑線加寬
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.28'))  # 提早停轉，避免轉過頭
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.26'))
+FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
+FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
 OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.55'))
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
@@ -79,11 +79,11 @@ SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in
     'False',
 }
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-# continuous：人在畫面就持續慢轉到置中（pulse 太短會「有 L/R 但車不動」）
-TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
-TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.25'))
-TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.30'))
-STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.25'))
+# pulse：短轉→停看→再微調，減少連續轉過頭左右晃
+TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.16'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.45'))
+STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.12'))
 FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
 KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
@@ -818,13 +818,14 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
   global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
   global last_turn_cmd_at
 
-  enter = max(abs(CENTER_DEADZONE), 0.05)
-  stop_dz = min(max(abs(CENTER_EXIT), 0.05), enter * 0.85)
+  enter = max(abs(CENTER_DEADZONE), 0.08)
+  # 停轉帶要夠寬：一進 EXIT 就停，避免單側輪慣性轉過中線又反向晃
+  stop_dz = min(max(abs(CENTER_EXIT), enter * 0.65), enter * 0.92)
   if aim_mode_note in {'feet', 'knees', 'legs-box'}:
-    enter = min(0.55, enter * max(FEET_DEADZONE_SCALE, 1.0))
-    stop_dz = min(enter * 0.85, stop_dz * max(FEET_DEADZONE_SCALE, 1.0))
+    enter = min(0.60, enter * max(FEET_DEADZONE_SCALE, 1.0))
+    stop_dz = min(enter * 0.92, max(stop_dz, enter * 0.70))
 
-  # 最高優先：已在死區內 → 絕對不轉
+  # 最高優先：已在停轉帶 → 絕對不轉
   if abs(offset) <= stop_dz:
     _reset_steer_pulse()
     return None, f'in-deadzone aim={aim_mode_note} off={offset:+.2f}'
@@ -833,7 +834,7 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
     return None, f'in-deadzone aim={aim_mode_note} off={offset:+.2f}'
 
   if steer_latch == 'L':
-    # 回到停轉帶或已越過中央偏右 → 立刻停，禁止繼續往左過衝
+    # 回到停轉帶、或已越過中央偏右 → 立刻停（防過衝）
     if offset >= -stop_dz:
       _reset_steer_pulse()
       return None, f'stop-L aim={aim_mode_note} off={offset:+.2f}'
@@ -1286,10 +1287,14 @@ def draw_hud(
   del has_person, offset, distance, dist_age, status, fall_txt, lock_txt, tof_mm
   h, w = frame.shape[:2]
   cx = w // 2
-  half = int(CENTER_DEADZONE * (w / 2))
+  half_enter = int(CENTER_DEADZONE * (w / 2))
+  half_exit = int(CENTER_EXIT * (w / 2))
 
-  cv2.line(frame, (cx - half, 0), (cx - half, h), (70, 70, 70), 1)
-  cv2.line(frame, (cx + half, 0), (cx + half, h), (70, 70, 70), 1)
+  # 黑線：偏出才開始轉；灰線：進入就停轉（防過衝）
+  cv2.line(frame, (cx - half_enter, 0), (cx - half_enter, h), (70, 70, 70), 2)
+  cv2.line(frame, (cx + half_enter, 0), (cx + half_enter, h), (70, 70, 70), 2)
+  cv2.line(frame, (cx - half_exit, 0), (cx - half_exit, h), (140, 140, 140), 1)
+  cv2.line(frame, (cx + half_exit, 0), (cx + half_exit, h), (140, 140, 140), 1)
   cv2.line(frame, (cx, 0), (cx, h), (0, 220, 255), 1)
 
   follow_zh = '跟隨中' if following else '待機'
