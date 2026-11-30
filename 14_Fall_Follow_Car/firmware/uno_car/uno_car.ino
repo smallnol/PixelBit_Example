@@ -36,15 +36,16 @@ const uint16_t TOF_FAIL_MM = 8190;
 const int16_t TOF_OFFSET_MM = -22;
 
 // F≈70
-// L/R 跟隨置中：兩輪同向慢轉 外側70/內側55（夠扭力、轉速不快）
+// L/R 跟隨置中：人在左→只轉右側輪、左側停；人在右→只轉左側輪、右側停
+//   （避免兩側同向造成「邊轉邊往前衝」）
 // A/D 手動大力轉：外側75/內側-40
 // Z 搜尋自轉要慢，避免鏡頭糊掉找不到人
 const int BASE_FORWARD_SPEED = 70;
 const int BASE_REVERSE_SPEED = 60;
 const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
-const int BASE_TURN_SPEED = 70;
-const int BASE_TURN_INNER = 55;
+const int BASE_TURN_SPEED = 55;   // 外側慢轉（單側驅動）
+const int BASE_TURN_INNER = 0;    // 內側停轉
 const int BASE_HARD_TURN_SPEED = 75;
 const int BASE_HARD_TURN_INNER = -40;
 const int BASE_SPIN_SPEED = 32;
@@ -159,12 +160,14 @@ void cmdToTargets(char cmd, int &L, int &R) {
       R = -BASE_REVERSE_SPEED;
       break;
     case CMD_LEFT:
-      L = BASE_TURN_INNER;
+      // 人在畫面左側 → 左轉：左輪停、右輪前進
+      L = BASE_TURN_INNER;   // 0
       R = BASE_TURN_SPEED;
       break;
     case CMD_RIGHT:
+      // 人在畫面右側 → 右轉：右輪停、左輪前進
       L = BASE_TURN_SPEED;
-      R = BASE_TURN_INNER;
+      R = BASE_TURN_INNER;   // 0
       break;
     case CMD_HARD_LEFT:
       L = BASE_HARD_TURN_INNER;
