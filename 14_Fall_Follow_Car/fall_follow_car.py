@@ -60,8 +60,8 @@ MOTOR_BAUD = int(
 MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 
 # --- 跟隨參數 ---
-START_DIST = float(os.getenv('START_DIST', '2.8'))
-STOP_DIST = float(os.getenv('STOP_DIST', '2.5'))
+START_DIST = float(os.getenv('START_DIST', '2.5'))
+STOP_DIST = float(os.getenv('STOP_DIST', '2.4'))
 # UWB 若偏大（實際更近），設負值校正，例如 -0.8
 UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
 # 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
