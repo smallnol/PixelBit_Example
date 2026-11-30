@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-wider-center'
+APP_VERSION = 'fall-follow-2026-11-30-sticky-lock'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -102,9 +102,15 @@ ENABLE_GESTURE_LOCK = os.getenv('ENABLE_GESTURE_LOCK', '1').strip() not in {'0',
 GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '1.2'))
 # HSV：正常更新門檻／遺失重認門檻（舊版遺失時反而用 0.72 更嚴 → 紫色也認不回）
 HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.55'))
-HSV_REID_REACQUIRE = float(os.getenv('HSV_REID_REACQUIRE', '0.38'))
-HSV_REID_MARGIN = float(os.getenv('HSV_REID_MARGIN', '0.06'))
+HSV_REID_REACQUIRE = float(os.getenv('HSV_REID_REACQUIRE', '0.42'))
+HSV_REID_MARGIN = float(os.getenv('HSV_REID_MARGIN', '0.10'))
 HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.40'))
+# 鎖定 ID 還在畫面時：外觀再差也先黏住（避免路人搶鎖）
+LOCK_STICKY_ID = os.getenv('LOCK_STICKY_ID', '1').strip() not in {'0', 'false', 'False'}
+# 指定人被擋住／丟 ID 後，多久內禁止改認別人
+LOCK_MISS_GRACE_SECONDS = float(os.getenv('LOCK_MISS_GRACE_SECONDS', '1.2'))
+# 重認時：離上次位置太遠的人扣分（路人橫切中央也不該贏）
+LOCK_POS_PENALTY = float(os.getenv('LOCK_POS_PENALTY', '0.55'))
 # 相容舊 .env 名稱（若仍寫 HSV_REID_SEARCH 則當重認門檻用）
 _hsv_search_legacy = os.getenv('HSV_REID_SEARCH', '').strip()
 if _hsv_search_legacy:
@@ -180,6 +186,9 @@ turn_pulse_dir: str | None = None
 aim_mode_note = 'body'
 follow_engage_at: float | None = None
 locked_target_hist_upper: np.ndarray | None = None
+lock_miss_since: float | None = None
+last_lock_offset = 0.0
+last_lock_bbox: tuple[int, int, int, int] | None = None
 smoothed_offset: float | None = None
 last_turn_cmd_at = 0.0
 
@@ -670,10 +679,28 @@ def _set_lock_template(person: dict) -> None:
   locked_target_hist_upper = person.get('hist_upper')
 
 
+def _remember_lock_pose(person: dict) -> None:
+  global last_lock_offset, last_lock_bbox, lock_miss_since
+  last_lock_offset = float(person.get('offset', 0.0))
+  last_lock_bbox = tuple(person['bbox']) if person.get('bbox') is not None else None
+  lock_miss_since = None
+
+
+def _bbox_center_dist(a: tuple[int, int, int, int] | None, b: tuple[int, int, int, int] | None) -> float:
+  if a is None or b is None:
+    return 1.0
+  ax = 0.5 * (a[0] + a[2])
+  ay = 0.5 * (a[1] + a[3])
+  bx = 0.5 * (b[0] + b[2])
+  by = 0.5 * (b[1] + b[3])
+  # 正規化到約 0~1.4（對角）
+  return min(1.5, ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5 / 640.0)
+
+
 def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict | None, str]:
-  """處理鎖定／手勢／HSV 重連。回傳 (target_person, lock_note)。"""
+  """處理鎖定／手勢／HSV 重連。指定人還在就黏住，不因路人橫切改鎖。"""
   global locked_target_id, locked_target_hist, lock_request_center, gesture_raise_since
-  global search_exhausted, locked_target_hist_upper
+  global search_exhausted, locked_target_hist_upper, lock_miss_since
 
   del frame
   note = 'unlocked'
@@ -687,6 +714,7 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
       if best['track_id'] is not None:
         locked_target_id = best['track_id']
         _set_lock_template(best)
+        _remember_lock_pose(best)
         note = f'locked center id={locked_target_id}'
         print(f'🎯 鎖定中央目標 ID={locked_target_id}（已存衣物 HSV）', flush=True)
       else:
@@ -707,6 +735,7 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         if now - gesture_raise_since[tid] >= GESTURE_LOCK_SECONDS:
           locked_target_id = tid
           _set_lock_template(p)
+          _remember_lock_pose(p)
           note = f'gesture lock id={tid}'
           print(f'✋ 手勢鎖定目標 ID={tid}（已存衣物 HSV）', flush=True)
           gesture_raise_since.clear()
@@ -718,9 +747,10 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         gesture_raise_since.pop(tid, None)
 
   if locked_target_id is None:
+    lock_miss_since = None
     return None, note if note != 'unlocked' else 'unlocked'
 
-  # track_id 命中：仍用 HSV 驗證，避免交叉／繞背時 ByteTrack 對調 ID
+  # track_id 還在：預設死黏（深色衣服／路人經過也不改鎖）
   id_hit = None
   for p in people:
     if p['track_id'] == locked_target_id:
@@ -730,6 +760,7 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
   if id_hit is not None:
     if locked_target_hist is None:
       _set_lock_template(id_hit)
+      _remember_lock_pose(id_hit)
       return id_hit, f'locked id={locked_target_id}'
 
     sim = max(
@@ -737,12 +768,17 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         hist_similarity(locked_target_hist_upper, id_hit.get('hist_upper')),
         hist_similarity(locked_target_hist, id_hit.get('hist_lower')),
     )
-    if sim < 0:
-      return id_hit, f'locked id={locked_target_id} (no hist)'
+    if LOCK_STICKY_ID:
+      # ID 仍在就回傳指定人；只在外觀夠像時更新模板
+      if sim >= HSV_REID_THRESHOLD and clothing_hist(id_hit) is not None:
+        _set_lock_template(id_hit)
+      _remember_lock_pose(id_hit)
+      return id_hit, f'locked sticky id={locked_target_id} sim={sim:.2f}'
 
-    if sim >= HSV_ID_VERIFY:
+    if sim < 0 or sim >= HSV_ID_VERIFY:
       if clothing_hist(id_hit) is not None and sim >= HSV_REID_THRESHOLD:
         _set_lock_template(id_hit)
+      _remember_lock_pose(id_hit)
       return id_hit, f'locked id={locked_target_id}'
 
     print(
@@ -751,10 +787,20 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         flush=True,
     )
 
-  # ID 消失／換號 → 用衣物 HSV 重認（遺失時門檻放寬；手動轉回人時較易找回）
+  # ID 暫時消失：寬限內不改認路人（擋住一下先撐住）
+  if lock_miss_since is None:
+    lock_miss_since = now
+  miss_for = now - lock_miss_since
+  if miss_for < LOCK_MISS_GRACE_SECONDS:
+    return None, (
+        f'locked id={locked_target_id} occluded hold '
+        f'{miss_for:.1f}s/{LOCK_MISS_GRACE_SECONDS:.1f}s'
+    )
+
+  # 寬限過後才 HSV 重認：偏好「還在上次位置附近」且明顯勝出
   if locked_target_hist is not None and people:
-    lost = target_lost_since is not None
-    thr = HSV_REID_REACQUIRE if lost else HSV_REID_THRESHOLD
+    lost = True
+    thr = HSV_REID_REACQUIRE
     scored: list[tuple[float, float, dict]] = []
     for p in people:
       if p['track_id'] is None:
@@ -766,21 +812,29 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
       )
       if sim < thr:
         continue
-      # 遺失重認：相似度 + 偏中央加分（你手動把車轉正時較容易對上）
-      center_bonus = (1.0 - min(1.0, abs(float(p['offset'])))) * (0.25 if lost else 0.0)
-      scored.append((sim + center_bonus, sim, p))
+      # 靠近上次鎖定位置加分；離很遠（橫切路人）重罰
+      pos_err = abs(float(p['offset']) - float(last_lock_offset))
+      bbox_err = _bbox_center_dist(last_lock_bbox, tuple(p['bbox']))
+      pos_score = 1.0 - min(1.0, 0.7 * pos_err + 0.5 * bbox_err)
+      score = sim + LOCK_POS_PENALTY * (pos_score - 0.5)
+      scored.append((score, sim, p))
     if scored:
       scored.sort(key=lambda x: x[0], reverse=True)
       best_score, best_sim, best_p = scored[0]
-      if len(scored) > 1 and (best_score - scored[1][0]) < HSV_REID_MARGIN and not lost:
+      if len(scored) > 1 and (best_score - scored[1][0]) < HSV_REID_MARGIN:
         return None, f'locked id={locked_target_id} LOST (ambiguous reid)'
+      # 位置差太大且外觀只是勉強過門檻 → 不換人
+      if (
+          abs(float(best_p['offset']) - float(last_lock_offset)) > 0.55
+          and best_sim < HSV_REID_THRESHOLD
+      ):
+        return None, f'locked id={locked_target_id} LOST (reject far reid)'
       old = locked_target_id
       locked_target_id = best_p['track_id']
       search_exhausted = False
-      if lost or clothing_hist(best_p) is not None:
-        # 重認成功可輕觸模板；遺失重認不覆蓋太狠——僅在上半身可用時更新
-        if best_p.get('hist_upper') is not None and best_sim >= HSV_REID_THRESHOLD:
-          _set_lock_template(best_p)
+      if best_p.get('hist_upper') is not None and best_sim >= HSV_REID_THRESHOLD:
+        _set_lock_template(best_p)
+      _remember_lock_pose(best_p)
       print(
           f'🔁 HSV 衣物重認: {old} → {locked_target_id} '
           f'(sim={best_sim:.2f}, thr={thr:.2f}, lost={lost})',
@@ -1068,12 +1122,22 @@ def decide_command(
     settle_left = FOLLOW_SETTLE_SECONDS - (now - follow_engage_at)
     return 'S', f'follow settle {settle_left:.1f}s hold', False
 
-  # 鎖定目標暫時 LOST，但畫面還有人（含只剩腳）：跟最後方位那側，禁止空白自轉
+  # 鎖定目標暫時 LOST
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
+    # 指定人被擋住的寬限內：停住，不要改跟路人（soft-lock 會搶鎖）
+    if lock_miss_since is not None and (now - lock_miss_since) < LOCK_MISS_GRACE_SECONDS:
+      left = LOCK_MISS_GRACE_SECONDS - (now - lock_miss_since)
+      follow_recovery_note = f'lock occluded hold {left:.1f}s (keep id)'
+      return 'S', follow_recovery_note, False
+    # 寬限後且畫面有人：只允許跟「靠近上次鎖定位置」者，避免橫切路人
     if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
-      follow_recovery_note = f'soft-lock feet/body off={nearest_offset:+.2f}'
+      # nearest_offset 已在控制迴圈依 last_seen／last_lock 選過
+      if abs(float(nearest_offset) - float(last_lock_offset)) > 0.45:
+        follow_recovery_note = 'soft-lock skip far passerby'
+        return _recover_when_target_lost(now)
+      follow_recovery_note = f'soft-lock near last lock off={nearest_offset:+.2f}'
       last_seen_offset = float(nearest_offset)
       if nearest_offset < -0.06:
         last_bias_dir = 'L'
@@ -1458,8 +1522,8 @@ def control_loop() -> None:
       need_lock = locked is None
       nearest_off = 0.0
       if people:
-        # soft-lock：優先靠近「人剛離開的方位」，不要永遠撿畫面正中央
-        ref = float(last_seen_offset)
+        # soft-lock：靠近上次鎖定位置／最後方位，不要撿橫切過中央的路人
+        ref = float(last_lock_offset if locked_target_id is not None else last_seen_offset)
         nearest_off = _smooth_offset(
             float(min(people, key=lambda p: abs(float(p['offset']) - ref))['offset'])
         )
@@ -2039,6 +2103,7 @@ def api_unlock_target():
   global locked_target_id, locked_target_hist, locked_target_hist_upper, gesture_raise_since
   global target_lost_since, search_spin_since, search_exhausted
   global stuck_forward_since, stuck_dist_ref, follow_recovery_note
+  global lock_miss_since, last_lock_offset, last_lock_bbox
   with state_lock:
     locked_target_id = None
     locked_target_hist = None
@@ -2050,6 +2115,9 @@ def api_unlock_target():
     stuck_forward_since = None
     stuck_dist_ref = None
     follow_recovery_note = ''
+    lock_miss_since = None
+    last_lock_offset = 0.0
+    last_lock_bbox = None
   _reset_steer_pulse()
   print('🔓 已解除目標鎖定', flush=True)
   return jsonify({'ok': True, 'locked_target_id': None})
