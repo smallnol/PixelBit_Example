@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-29-soft-turn-stop'
+APP_VERSION = 'fall-follow-2026-11-30-center-slow'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -65,24 +65,25 @@ STOP_DIST = float(os.getenv('STOP_DIST', '2.8'))
 UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
 # 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
 FOLLOW_TOF_STOP_MM = int(os.getenv('FOLLOW_TOF_STOP_MM', '1600'))
-# ===== 置中優先（距離再遠也先轉到畫面中央，再 UWB 前進）=====
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.32'))  # 明顯偏了才微調
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.20'))
-FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.22'))
-FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.8'))
-FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.50'))
-OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.60'))
+# ===== 置中優先：人在畫面內先慢速差速轉到中央，再談前進 =====
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.22'))  # 偏出此值開始慢轉
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.12'))  # 回到此內停轉
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.16'))
+# 腳瞄準時死區略放寬（換腳晃動），但仍要能置中
+FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.25'))
+FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.35'))
+OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.55'))
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
     'false',
     'False',
 }
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-# 跟隨用短脈衝微調（手動 A/D 才是大力轉）
-TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
-TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.12'))
-TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.40'))
-STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.12'))
+# continuous：人在畫面就持續慢轉到置中（pulse 太短會「有 L/R 但車不動」）
+TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.25'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.30'))
+STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.25'))
 FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
 KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
@@ -92,10 +93,10 @@ UWB_STALE_SECONDS = float(os.getenv('UWB_STALE_SECONDS', '1.0'))
 TOF_STALE_SECONDS = float(os.getenv('TOF_STALE_SECONDS', '1.0'))
 CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.12'))
 CMD_HEARTBEAT_SECONDS = float(os.getenv('CMD_HEARTBEAT_SECONDS', '0.8'))
-# 提高解析度：舉手鎖定較穩（Pi5 可負擔）
-FRAME_WIDTH = int(os.getenv('FRAME_WIDTH', '1280'))
-FRAME_HEIGHT = int(os.getenv('FRAME_HEIGHT', '720'))
-YOLO_IMGSZ = int(os.getenv('YOLO_IMGSZ', '416'))
+# 預設 640x480（Pi 較穩）；可在 .env 改
+FRAME_WIDTH = int(os.getenv('FRAME_WIDTH', '640'))
+FRAME_HEIGHT = int(os.getenv('FRAME_HEIGHT', '480'))
+YOLO_IMGSZ = int(os.getenv('YOLO_IMGSZ', '320'))
 STOP_FOLLOW_ON_FALL = os.getenv('STOP_FOLLOW_ON_FALL', '1').strip() not in {'0', 'false', 'False'}
 ENABLE_GESTURE_LOCK = os.getenv('ENABLE_GESTURE_LOCK', '1').strip() not in {'0', 'false', 'False'}
 GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '1.2'))
@@ -113,9 +114,9 @@ if _hsv_search_legacy:
     pass
 LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.35'))
 # 遺失後先依最後方位小轉，再自轉（勿一遺失就 Z）
-SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '2.5'))
+SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '3.5'))
 LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'false', 'False'}
-Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '15.0'))
+Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '20.0'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
 AVOID_MM = int(os.getenv('AVOID_MM', '350'))
@@ -977,9 +978,10 @@ def _follow_centered_motion(
     tof_mm: int = 8190,
     tof_age: float = 999.0,
 ) -> tuple[str, str, bool]:
-  """先微調置中；只有上身瞄準且夠遠才 F。只見腳不衝刺。"""
+  """人在畫面：先慢速差速轉到置中；置中後才依距離 F。只見腳可置中但不前進。"""
   turn_cmd, turn_note = _center_first_turn(offset, now)
   if turn_cmd is not None:
+    # 畫面內置中用 L/R（兩輪同向慢轉）；不是 Z 自轉
     return turn_cmd, f'{tag} {turn_note}', False
 
   fwd_gate = min(abs(FORWARD_OFFSET_MAX), abs(CENTER_DEADZONE))
@@ -991,9 +993,9 @@ def _follow_centered_motion(
     left = FORWARD_AFTER_TURN_SECONDS - since_turn
     return 'S', f'{tag} post-turn hold {left:.2f}s (no F yet)', False
 
-  # 只見腳／下半身：人通常已在近處，只微調／停，禁止往腳衝
+  # 只見腳／下半身：允許上面的 L/R 置中，但禁止往腳衝刺前進
   if aim_mode_note in {'feet', 'knees', 'legs-box'}:
-    return 'S', f'{tag} feet-only hold (no F) aim={aim_mode_note}', False
+    return 'S', f'{tag} feet-only centered hold (no F) aim={aim_mode_note}', False
 
   dist = _uwb_dist_m(distance) if dist_ok else None
   tof_blocks = _tof_fresh(tof_age) and int(tof_mm) < FOLLOW_TOF_STOP_MM

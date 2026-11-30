@@ -35,16 +35,19 @@ const uint16_t TOF_FAIL_MM = 8190;
 // 改完請重燒 UNO；再尺量一次微調
 const int16_t TOF_OFFSET_MM = -22;
 
-// F≈70；跟隨微調 L/R=外側62/內側50；手動大力轉 A/D=外側75/內側-40；Z≈±65
+// F≈70
+// L/R 跟隨置中：兩輪同向慢轉 外側70/內側55（夠扭力、轉速不快）
+// A/D 手動大力轉：外側75/內側-40
+// Z 搜尋自轉要慢，避免鏡頭糊掉找不到人
 const int BASE_FORWARD_SPEED = 70;
 const int BASE_REVERSE_SPEED = 60;
 const int FWD_ADD_L = 0;
 const int FWD_ADD_R = 0;
-const int BASE_TURN_SPEED = 62;       // L/R 跟隨微調（外側）
-const int BASE_TURN_INNER = 50;       // L/R 跟隨微調（內側，同向）
-const int BASE_HARD_TURN_SPEED = 75;  // A/D 手動大力轉
+const int BASE_TURN_SPEED = 70;
+const int BASE_TURN_INNER = 55;
+const int BASE_HARD_TURN_SPEED = 75;
 const int BASE_HARD_TURN_INNER = -40;
-const int BASE_SPIN_SPEED = 65;
+const int BASE_SPIN_SPEED = 32;
 const unsigned int MOTOR_CMD_GAP_US = 4000;
 // 測馬達時可暫關避障，避免壞掉的 VL53 誤報過近把 F 改成 S
 const bool ENABLE_TOF_AVOID = true;
@@ -200,11 +203,11 @@ void softApplyTargets(bool force) {
   if (activeCmd == CMD_FORWARD || activeCmd == CMD_REVERSE) {
     step = 10;
   } else if (activeCmd == CMD_LEFT || activeCmd == CMD_RIGHT) {
-    step = 10;
+    step = 8;   // 慢爬升，置中較穩
   } else if (activeCmd == CMD_HARD_LEFT || activeCmd == CMD_HARD_RIGHT) {
     step = 14;
   } else if (activeCmd == CMD_SPIN) {
-    step = 14;
+    step = 6;   // 自轉更慢，鏡頭較不糊
   }
   int desireL = tgtLeft;
   int desireR = tgtRight;
