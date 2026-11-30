@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-pulse-verify'
+APP_VERSION = 'fall-follow-2026-11-30-line-swap'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -67,9 +67,9 @@ UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
 # 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
 FOLLOW_TOF_STOP_MM = int(os.getenv('FOLLOW_TOF_STOP_MM', '1600'))
 # ===== 置中優先：人在畫面內先慢速轉到中央，再談前進 =====
-# 黑線＝DEADZONE（偏出才開始轉）；內層灰線＝EXIT（進入就停轉，防過衝左右晃）
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.30'))  # 黑框（疑似指定人確認區）
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.22'))
+# 外側灰線＝DEADZONE（偏出才開始轉）；內側黑線＝EXIT（進入就停轉，防過衝）
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.30'))  # 外側：超過才開始微轉
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.22'))  # 內側：轉的時候進這條就停
 FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.18'))
 FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
 FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
@@ -1505,11 +1505,11 @@ def draw_hud(
   half_enter = int(CENTER_DEADZONE * (w / 2))
   half_exit = int(CENTER_EXIT * (w / 2))
 
-  # 黑框加粗：停看時確認人體是否在框內
-  cv2.line(frame, (cx - half_enter, 0), (cx - half_enter, h), (40, 40, 40), 4)
-  cv2.line(frame, (cx + half_enter, 0), (cx + half_enter, h), (40, 40, 40), 4)
-  cv2.line(frame, (cx - half_exit, 0), (cx - half_exit, h), (120, 120, 120), 2)
-  cv2.line(frame, (cx + half_exit, 0), (cx + half_exit, h), (120, 120, 120), 2)
+  # 外側灰線＝開始轉（DEADZONE）；內側黑線＝停轉（EXIT）
+  cv2.line(frame, (cx - half_enter, 0), (cx - half_enter, h), (120, 120, 120), 2)
+  cv2.line(frame, (cx + half_enter, 0), (cx + half_enter, h), (120, 120, 120), 2)
+  cv2.line(frame, (cx - half_exit, 0), (cx - half_exit, h), (40, 40, 40), 4)
+  cv2.line(frame, (cx + half_exit, 0), (cx + half_exit, h), (40, 40, 40), 4)
   cv2.line(frame, (cx, 0), (cx, h), (0, 220, 255), 1)
 
   follow_zh = '跟隨中' if following else '待機'
