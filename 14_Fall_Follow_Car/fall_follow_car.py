@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-pos-sticky'
+APP_VERSION = 'fall-follow-2026-11-30-feet-hold'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -91,6 +91,13 @@ TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '1.0'))
 STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.12'))
 FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
+# 只見下半身／腳仍在畫面 → 不左右偏轉；腳出畫才往離開方向微轉
+FEET_INFRAME_NO_TURN = os.getenv('FEET_INFRAME_NO_TURN', '1').strip() not in {
+    '0',
+    'false',
+    'False',
+}
+FEET_EXIT_BIAS_SECONDS = float(os.getenv('FEET_EXIT_BIAS_SECONDS', '2.0'))
 KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
 KP_FEET_CONF = float(os.getenv('KP_FEET_CONF', '0.12'))
 YOLO_CONF = float(os.getenv('YOLO_CONF', '0.20'))  # 略降，模糊時較易仍抓到人
@@ -204,6 +211,8 @@ turn_pulse_phase = 'burst'  # 'burst' | 'settle'
 turn_pulse_until = 0.0
 turn_pulse_dir: str | None = None
 aim_mode_note = 'body'
+last_aim_lower = False  # 上一幀是否只見腳／下半身
+feet_exit_dir: str | None = None  # 腳離開畫面的方向 L/R
 follow_engage_at: float | None = None
 locked_target_hist_upper: np.ndarray | None = None
 lock_miss_since: float | None = None
@@ -958,17 +967,24 @@ def _reset_steer_pulse() -> None:
   turn_pulse_dir = None
 
 
+def _is_lower_body_aim(mode: str | None = None) -> bool:
+  m = aim_mode_note if mode is None else mode
+  return m in {'feet', 'knees', 'legs-box'}
+
+
 def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
-  """人在畫面：偏出死區才 L/R；一回到死區內立刻停轉。腳瞄準時死區加寬。"""
+  """人在畫面：偏出死區才 L/R；一回到死區內立刻停轉。"""
   global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
   global last_turn_cmd_at, last_center_cmd
+
+  # 只見下半身／腳還在畫面 → 不左右偏轉（等腳出畫才依離開方向微轉）
+  if FEET_INFRAME_NO_TURN and _is_lower_body_aim():
+    _reset_steer_pulse()
+    return None, f'lower-body in-frame hold (no turn) aim={aim_mode_note}'
 
   enter = max(abs(CENTER_DEADZONE), 0.08)
   # 停轉帶要夠寬：一進 EXIT 就停，避免單側輪慣性轉過中線又反向晃
   stop_dz = min(max(abs(CENTER_EXIT), enter * 0.65), enter * 0.92)
-  if aim_mode_note in {'feet', 'knees', 'legs-box'}:
-    enter = min(0.60, enter * max(FEET_DEADZONE_SCALE, 1.0))
-    stop_dz = min(enter * 0.92, max(stop_dz, enter * 0.70))
 
   # 最高優先：已在停轉帶 → 絕對不轉
   if abs(offset) <= stop_dz:
@@ -1129,19 +1145,46 @@ def _search_spin_dir_cmd(now: float | None = None) -> str:
 
 
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """目標丟失：只停住，不再偏轉／自轉搜尋。"""
+  """目標丟失：一般停住；若是腳／下半身出畫 → 往離開方向微轉一陣。"""
   global target_lost_since, follow_recovery_note, search_spin_since, search_bias_cmd
+  global feet_exit_dir
 
   _reset_steer_pulse()
   if target_lost_since is None:
     target_lost_since = now
     search_spin_since = None
-    search_bias_cmd = None
-    print(
-        f'🛑 target lost → hold S '
-        f'(off={last_seen_offset:+.2f} side={person_clear_side})',
-        flush=True,
-    )
+    # 腳出畫：鎖離開方向；否則不搜尋
+    if last_aim_lower or feet_exit_dir in {'L', 'R'}:
+      search_bias_cmd = feet_exit_dir or _bias_dir_from_last_seen(now)
+      feet_exit_dir = search_bias_cmd
+      print(
+          f'👟 feet/lower left frame → micro-turn {search_bias_cmd} '
+          f'(off={last_seen_offset:+.2f})',
+          flush=True,
+      )
+    else:
+      search_bias_cmd = None
+      print(
+          f'🛑 target lost → hold S '
+          f'(off={last_seen_offset:+.2f} side={person_clear_side})',
+          flush=True,
+      )
+
+  lost_for = now - target_lost_since
+  if lost_for < LOST_GRACE_SECONDS:
+    follow_recovery_note = f'lost grace {lost_for:.1f}s hold'
+    return 'S', follow_recovery_note, False
+
+  # 腳出畫：與跟隨相同的 L/R 微轉，朝離開方向轉一小段
+  if search_bias_cmd in {'L', 'R'}:
+    after = lost_for - LOST_GRACE_SECONDS
+    if after < max(0.3, FEET_EXIT_BIAS_SECONDS):
+      follow_recovery_note = (
+          f'feet-exit bias {search_bias_cmd} '
+          f'{after:.1f}/{FEET_EXIT_BIAS_SECONDS:.1f}s'
+      )
+      return search_bias_cmd, follow_recovery_note, False
+
   follow_recovery_note = 'target lost: hold S (no search spin)'
   return 'S', follow_recovery_note, False
 
@@ -1208,9 +1251,9 @@ def _follow_centered_motion(
     left = FORWARD_AFTER_TURN_SECONDS - since_turn
     return 'S', f'{tag} post-turn hold {left:.2f}s (no F yet)', False
 
-  # 只見腳／下半身：允許上面的 L/R 置中，但禁止往腳衝刺前進
-  if aim_mode_note in {'feet', 'knees', 'legs-box'}:
-    return 'S', f'{tag} feet-only centered hold (no F) aim={aim_mode_note}', False
+  # 只見腳／下半身仍在畫面：不前進（偏轉已在 _center_first_turn 關掉）
+  if _is_lower_body_aim():
+    return 'S', f'{tag} lower-body in-frame hold aim={aim_mode_note}', False
 
   dist = _uwb_dist_m(distance) if dist_ok else None
   tof_blocks = _tof_fresh(tof_age) and int(tof_mm) < FOLLOW_TOF_STOP_MM
@@ -1673,15 +1716,27 @@ def control_loop() -> None:
       annotated = frame.copy()
       annotated = draw_people(annotated, people, locked_target_id, target)
 
-      global aim_mode_note, smoothed_offset
+      global aim_mode_note, smoothed_offset, last_aim_lower, feet_exit_dir
       has_person = target is not None
       if target is not None:
         offset = _smooth_offset(float(target['offset']))
         aim_mode_note = str(target.get('aim_mode') or 'body')
         bbox = target['bbox']
+        if _is_lower_body_aim(aim_mode_note):
+          last_aim_lower = True
+          if offset < -0.08:
+            feet_exit_dir = 'L'
+          elif offset > 0.08:
+            feet_exit_dir = 'R'
+        else:
+          last_aim_lower = False
+          feet_exit_dir = None
       else:
         smoothed_offset = None
         offset = 0.0
+        # 下半身／腳剛從畫面消失 → 留下離開方向供微轉
+        if last_aim_lower and feet_exit_dir not in {'L', 'R'}:
+          feet_exit_dir = _bias_dir_from_last_seen(time.time())
         aim_mode_note = 'lost'
         bbox = None
 
@@ -2330,7 +2385,7 @@ def api_unlock_target():
   global target_lost_since, search_spin_since, search_exhausted, search_bias_cmd
   global stuck_forward_since, stuck_dist_ref, follow_recovery_note
   global lock_miss_since, last_lock_offset, last_lock_bbox
-  global person_clear_side, person_recentered
+  global person_clear_side, person_recentered, last_aim_lower, feet_exit_dir
   with state_lock:
     locked_target_id = None
     locked_target_hist = None
@@ -2348,6 +2403,8 @@ def api_unlock_target():
     last_lock_bbox = None
     person_clear_side = None
     person_recentered = True
+    last_aim_lower = False
+    feet_exit_dir = None
   _reset_steer_pulse()
   print('🔓 已解除目標鎖定', flush=True)
   return jsonify({'ok': True, 'locked_target_id': None})
