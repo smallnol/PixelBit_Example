@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-exit-side'
+APP_VERSION = 'fall-follow-2026-11-30-cont-1.2'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -76,7 +76,7 @@ FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40
 # 平滑太重會讓過衝後 last_seen 還停在舊側
 OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.35'))
 # continuous 單次最長轉多久就強制停看
-CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '0.80'))
+CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '1.20'))
 CONT_SETTLE_SECONDS = float(os.getenv('CONT_SETTLE_SECONDS', '0.35'))
 # 判定指定人在左／右：|offset| 超過此值算「明確在該側」
 EXIT_SIDE_ENTER = float(os.getenv('EXIT_SIDE_ENTER', '0.16'))
