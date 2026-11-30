@@ -52,7 +52,7 @@ VL53 正前×1：
 
 ### 協定
 
-- Pi → UNO：`F/L/R/Z/S/X`
+- Pi → UNO：`F/B/L/R/Z/S/X`（`B`=倒退）
 - UNO → Pi：`O:320`（正前 mm）
 - ESP32 → Pi：`D:1.85`（UWB m）
 
@@ -64,13 +64,17 @@ VL53 正前×1：
 | `L`／`R`／`Z` | 不覆寫（無側／後感測） |
 | `X` | 急停 |
 
-### 轉向（UNO `uno_car.ino`）
+### 轉向／置中優先（Pi + UNO）— 機器人行為
 
-- `F`：雙輪同向前進（速度 85）
-- `L`／`R`：**中等差速**外側 78／內側 32（跟隨修方位；勿用全速原地轉以免轉丟目標）
-- `Z`：遺失搜尋才原地自轉（速度 68）
-- Pi `CENTER_DEADZONE` 預設 `0.18`（中央附近先前進，微偏不急轉）
-- 改完速度後請**重燒 UNO**；改死區後更新 Pi `.env` 並重跑 `fall_follow_car.py`
+1. **開啟跟隨不再送測試 `Z`**（舊 bug：一開跟隨就左轉丟目標）；先 `FOLLOW_SETTLE` 停穩  
+2. **大致置中且 ≥2m** → 可直接緩速 `F`（`FORWARD_OFFSET_MAX`）  
+3. **明顯偏離** → `L`／`R` 置中；`TURN_MODE=continuous`  
+4. **瞄準**：有肩／髖用上身；只有腳才用腳  
+5. **HSV**：鎖定時自動學衣物色；遺失重認 `HSV_REID_REACQUIRE=0.38`  
+6. **UNO 馬達通道（實車校正）**：M1=左後、M2=右前、M3=右後、M4=左前(壞)  
+   - 後驅暫用：前進 M1+M3；左轉只 M3；右轉只 M1；M2/M4=OFF  
+7. 修好左前後再恢復四輪驅動  
+8. 更新 Pi `.py`／`.env`
 
 ---
 
@@ -79,11 +83,11 @@ VL53 正前×1：
 ```bash
 mkdir -p ~/fall_follow && cd ~/fall_follow
 curl -fsSL -o fall_follow_car.py \
-  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/fall_follow_car.py"
+  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/follow-center-turn-1509/14_Fall_Follow_Car/fall_follow_car.py"
 curl -fsSL -o line_media.py \
-  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/line_media.py"
+  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/follow-center-turn-1509/14_Fall_Follow_Car/line_media.py"
 curl -fsSL -o requirements.txt \
-  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/requirements.txt"
+  "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/follow-center-turn-1509/14_Fall_Follow_Car/requirements.txt"
 curl -fsSL -o .env.example \
   "https://raw.githubusercontent.com/smallnol/PixelBit_Example/cursor/vl53-front-only-1509/14_Fall_Follow_Car/.env.example"
 
@@ -103,7 +107,7 @@ python3 fall_follow_car.py
 便宜模組常有約 ±2cm 固定偏差。UNO 內常數：
 
 ```cpp
-const int16_t TOF_OFFSET_MM = -22;  // 實際 ≈ 讀值 + offset
+const int16_t TOF_OFFSET_MM = -33;  // 實際 ≈ 讀值 + offset
 ```
 
 尺量實際 150mm、序列約 172 → 設 `-22` 後重燒；再測一次微調。

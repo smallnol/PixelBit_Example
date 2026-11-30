@@ -14,7 +14,7 @@
 2. UWB 距離跟隨
 3. 特定人鎖定 + HSV Re-ID
 4. 跌倒偵測 + LINE + 急停 X
-5. 正前避障：1×VL53；F 且 <250mm → S
+5. 正前避障：1×VL53；F 且 <450mm → S（緩衝）
 6. 網頁 :5001（UWB + 正前 ToF）
 
 【二、供電】
@@ -24,7 +24,9 @@
 
 【三、協定】
 Pi ← ESP32：D:x.xx 、 O:mm（正前）
-Pi → ESP32 → UNO：F/L/R/Z/S/X
+Pi → ESP32 → UNO：F/B/L/R/A/D/Z/S/X
+  F=65 B=60｜L/R 跟隨外側60/內側0｜A/D 手動65/0｜Z/V 自轉±62｜AVOID 450mm
+  丟目標搜尋自轉：轉→停偵測→再轉（非連續轉）
 ESP32 GPIO17 → UNO D10；UNO D11 → ESP32 GPIO16
 
 【四、腳位】

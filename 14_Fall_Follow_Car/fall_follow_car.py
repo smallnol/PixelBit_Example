@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -27,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-26-turn-mid'
+APP_VERSION = 'fall-follow-2026-11-30-lost-bias'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -59,31 +60,90 @@ MOTOR_BAUD = int(
 MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 
 # --- 跟隨參數 ---
-START_DIST = float(os.getenv('START_DIST', '2.0'))
-STOP_DIST = float(os.getenv('STOP_DIST', '1.8'))
-# 略加大死區：人在畫面中央附近優先走 UWB 前進，避免微偏就大力 L/R 轉丟
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.18'))
+START_DIST = float(os.getenv('START_DIST', '2.7'))
+STOP_DIST = float(os.getenv('STOP_DIST', '2.5'))
+# UWB 若偏大（實際更近），設負值校正，例如 -0.8
+UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
+# 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
+FOLLOW_TOF_STOP_MM = int(os.getenv('FOLLOW_TOF_STOP_MM', '1600'))
+# ===== 置中優先：人在畫面內先慢速轉到中央，再談前進 =====
+# 外側灰線＝DEADZONE（偏出才開始轉）；內側黑線＝EXIT（進入就停轉，防過衝）
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.30'))  # 外側：超過才開始微轉
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.22'))  # 內側：轉的時候進這條就停
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.18'))
+FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
+FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
+# 平滑太重會讓過衝後 last_seen 還停在舊側
+OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.35'))
+CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '1.20'))
+CONT_SETTLE_SECONDS = float(os.getenv('CONT_SETTLE_SECONDS', '0.35'))
+EXIT_SIDE_ENTER = float(os.getenv('EXIT_SIDE_ENTER', '0.16'))
+SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
+    '0',
+    'false',
+    'False',
+}
+OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
+# pulse：轉 1s → 停 1s 看骨架／確認黑框內是否指定人 → 不是再轉
+TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '1.0'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '1.0'))
+STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.12'))
+FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
+AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
+# 只見下半身／腳仍在畫面 → 不左右偏轉；腳出畫才往離開方向微轉
+FEET_INFRAME_NO_TURN = os.getenv('FEET_INFRAME_NO_TURN', '1').strip() not in {
+    '0',
+    'false',
+    'False',
+}
+FEET_EXIT_BIAS_SECONDS = float(os.getenv('FEET_EXIT_BIAS_SECONDS', '2.0'))
+KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
+KP_FEET_CONF = float(os.getenv('KP_FEET_CONF', '0.12'))
+YOLO_CONF = float(os.getenv('YOLO_CONF', '0.20'))  # 略降，模糊時較易仍抓到人
 UWB_STALE_SECONDS = float(os.getenv('UWB_STALE_SECONDS', '1.0'))
 TOF_STALE_SECONDS = float(os.getenv('TOF_STALE_SECONDS', '1.0'))
-CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.15'))
+CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.12'))
 CMD_HEARTBEAT_SECONDS = float(os.getenv('CMD_HEARTBEAT_SECONDS', '0.8'))
-FRAME_WIDTH = int(os.getenv('FRAME_WIDTH', str(fall.FRAME_WIDTH)))
-FRAME_HEIGHT = int(os.getenv('FRAME_HEIGHT', str(fall.FRAME_HEIGHT)))
+# 預設 640x480（Pi 較穩）；可在 .env 改
+FRAME_WIDTH = int(os.getenv('FRAME_WIDTH', '640'))
+FRAME_HEIGHT = int(os.getenv('FRAME_HEIGHT', '480'))
 YOLO_IMGSZ = int(os.getenv('YOLO_IMGSZ', '320'))
 STOP_FOLLOW_ON_FALL = os.getenv('STOP_FOLLOW_ON_FALL', '1').strip() not in {'0', 'false', 'False'}
 ENABLE_GESTURE_LOCK = os.getenv('ENABLE_GESTURE_LOCK', '1').strip() not in {'0', 'false', 'False'}
-GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '2.0'))
-HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.60'))
-# 目標遺失搜尋中提高 Re-ID 門檻，降低誤跟路人
-HSV_REID_SEARCH = float(os.getenv('HSV_REID_SEARCH', '0.72'))
-# track_id 命中時仍做外觀驗證；低於此視為 ID 被對調（交叉／遮擋）
-HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.45'))
-LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '1.0'))
-SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '3.0'))
-Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '12.0'))
+GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '1.2'))
+# HSV：放寬角度／模糊時仍認回同一人（模板仍是鎖定當下的衣物色）
+HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.48'))
+HSV_REID_REACQUIRE = float(os.getenv('HSV_REID_REACQUIRE', '0.30'))
+HSV_REID_MARGIN = float(os.getenv('HSV_REID_MARGIN', '0.06'))
+HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.25'))
+# 鎖定 ID 還在畫面時：外觀再差也先黏住（避免路人搶鎖）
+LOCK_STICKY_ID = os.getenv('LOCK_STICKY_ID', '1').strip() not in {'0', 'false', 'False'}
+# 指定人被擋住／丟 ID 後，多久內禁止改認別人（模糊掉幀先撐住）
+LOCK_MISS_GRACE_SECONDS = float(os.getenv('LOCK_MISS_GRACE_SECONDS', '2.5'))
+# 重認時：離上次位置太遠的人扣分（路人橫切中央也不該贏）
+LOCK_POS_PENALTY = float(os.getenv('LOCK_POS_PENALTY', '0.65'))
+# 相容舊 .env 名稱（若仍寫 HSV_REID_SEARCH 則當重認門檻用）
+_hsv_search_legacy = os.getenv('HSV_REID_SEARCH', '').strip()
+if _hsv_search_legacy:
+  try:
+    HSV_REID_REACQUIRE = float(_hsv_search_legacy)
+  except ValueError:
+    pass
+LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.35'))
+# 丟失目標：往最後方向 L/R 微轉（不自轉）；轉→停看骨架→確認指定人
+SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '8.0'))
+LOST_BIAS_BURST_SECONDS = float(os.getenv('LOST_BIAS_BURST_SECONDS', '1.0'))
+LOST_BIAS_SETTLE_SECONDS = float(os.getenv('LOST_BIAS_SETTLE_SECONDS', '1.0'))
+LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'false', 'False'}
+# （舊自轉參數保留相容，預設不再用於丟失搜尋）
+Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '5.0'))
+SEARCH_SPIN_BURST_SECONDS = float(os.getenv('SEARCH_SPIN_BURST_SECONDS', '1.0'))
+SEARCH_SPIN_SETTLE_SECONDS = float(os.getenv('SEARCH_SPIN_SETTLE_SECONDS', '0.70'))
+SEARCH_SPIN_FLIP_SECONDS = float(os.getenv('SEARCH_SPIN_FLIP_SECONDS', '2.2'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
-AVOID_MM = int(os.getenv('AVOID_MM', '250'))
+AVOID_MM = int(os.getenv('AVOID_MM', '450'))
 TRACKER_CFG = os.getenv('TRACKER_CFG', 'bytetrack.yaml').strip() or 'bytetrack.yaml'
 
 DIST_LINE_RE = re.compile(r'D:\s*([0-9]+(?:\.[0-9]+)?)', re.IGNORECASE)
@@ -128,12 +188,39 @@ manual_cmd_until = 0.0
 
 # --- 跟隨復原／正前避障狀態 ---
 last_seen_offset = 0.0
+last_bias_dir: str | None = None  # 'L' | 'R'：人往哪側離開
+last_center_cmd: str | None = None  # 最近一次置中 L/R（判過衝用）
+# 指定人明確在左／右；若之後沒回中間就出畫 → 判定往該側離開
+person_clear_side: str | None = None  # 'L' | 'R'
+person_recentered = True  # 自上次明確偏左／右後，是否曾回到中間
+offset_history: deque[tuple[float, float]] = deque(maxlen=40)
 target_lost_since: float | None = None
 search_spin_since: float | None = None
+search_spin_phase = 'burst'  # 'burst' | 'settle'
+search_spin_until = 0.0
+search_spin_cmd = 'Z'  # 'Z' 正轉 | 'V' 反轉
+search_spin_flipped = False
+search_bias_cmd: str | None = None  # 遺失當下鎖死的微轉方向 L/R
 search_exhausted = False
 stuck_forward_since: float | None = None
 stuck_dist_ref: float | None = None
 follow_recovery_note = ''
+# 置中滯回／轉向狀態
+steer_latch: str | None = None  # 'L' | 'R' | None
+steer_latch_since = 0.0
+turn_pulse_phase = 'burst'  # 'burst' | 'settle'
+turn_pulse_until = 0.0
+turn_pulse_dir: str | None = None
+aim_mode_note = 'body'
+last_aim_lower = False  # 上一幀是否只見腳／下半身
+feet_exit_dir: str | None = None  # 腳離開畫面的方向 L/R
+follow_engage_at: float | None = None
+locked_target_hist_upper: np.ndarray | None = None
+lock_miss_since: float | None = None
+last_lock_offset = 0.0
+last_lock_bbox: tuple[int, int, int, int] | None = None
+smoothed_offset: float | None = None
+last_turn_cmd_at = 0.0
 
 print('正在載入 YOLO-pose...')
 model = YOLO('yolov8n-pose.pt')
@@ -439,62 +526,253 @@ def upper_hsv_hist(frame: np.ndarray, bbox: tuple[int, int, int, int]) -> np.nda
   return hist
 
 
+def lower_hsv_hist(frame: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray | None:
+  """下半身／腳 ROI（只拍到腳時仍可做外觀輔助）。"""
+  x1, y1, x2, y2 = bbox
+  h = max(1, y2 - y1)
+  ly1 = y1 + h // 2
+  x1c, y1c = max(0, x1), max(0, ly1)
+  x2c, y2c = min(frame.shape[1], x2), min(frame.shape[0], y2)
+  if x2c <= x1c or y2c <= y1c:
+    return None
+  roi = frame[y1c:y2c, x1c:x2c]
+  if roi.size < 40:
+    return None
+  hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+  hist = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
+  cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+  return hist
+
+
 def hist_similarity(a: np.ndarray | None, b: np.ndarray | None) -> float:
   if a is None or b is None:
     return -1.0
   return float(cv2.compareHist(a, b, cv2.HISTCMP_CORREL))
 
 
+def _mean_kp_x(kpts, idxs: tuple[int, ...], min_conf: float) -> float | None:
+  xs: list[float] = []
+  for i in idxs:
+    pt = fall._kp_xy(kpts, i, min_conf=min_conf)
+    if pt is not None:
+      xs.append(pt[0])
+  if not xs:
+    return None
+  return sum(xs) / len(xs)
+
+
+def aim_cx_and_mode(
+    kpts,
+    bbox: tuple[int, int, int, int],
+    frame_w: float,
+    frame_h: float,
+) -> tuple[float, str]:
+  """瞄準點：有肩／髖一定先用（直線跟隨穩）；只有上身關鍵點都沒有才用腳。"""
+  del frame_w
+  x1, y1, x2, y2 = bbox
+  # 幾乎只剩下半身：上緣很低、或貼底且框不夠高
+  lower_only = y1 > frame_h * 0.42
+  box_h = max(1.0, float(y2 - y1))
+  feet_crop = (y2 >= frame_h * 0.95) and (box_h < frame_h * 0.48) and (y1 > frame_h * 0.35)
+
+  def _upper_aim() -> tuple[float, str] | None:
+    if kpts is None:
+      return None
+    for idxs, label in (
+        ((5, 6), 'shoulders'),
+        ((11, 12), 'hips'),
+    ):
+      mx = _mean_kp_x(kpts, idxs, KP_AIM_CONF)
+      if mx is not None:
+        return mx, label
+    return None
+
+  def _feet_aim() -> tuple[float, str] | None:
+    if not AIM_FEET or kpts is None:
+      return None
+    for idxs, label in (
+        ((15, 16), 'feet'),
+        ((13, 14), 'knees'),
+    ):
+      mx = _mean_kp_x(kpts, idxs, KP_FEET_CONF)
+      if mx is not None:
+        return mx, label
+    return None
+
+  # 只要看得到上身，絕不用腳（走路換腳會讓車突然偏轉再直行撞人）
+  upper = _upper_aim()
+  if upper is not None:
+    return upper
+
+  if AIM_FEET and (lower_only or feet_crop):
+    feet = _feet_aim()
+    if feet is not None:
+      return feet
+    return (x1 + x2) / 2.0, 'legs-box'
+
+  feet = _feet_aim()
+  if feet is not None:
+    return feet
+  if lower_only or feet_crop:
+    return (x1 + x2) / 2.0, 'legs-box'
+  return (x1 + x2) / 2.0, 'body'
+
+
+def _smooth_offset(raw: float) -> float:
+  global smoothed_offset
+  alpha = min(max(OFFSET_SMOOTH, 0.0), 0.95)
+  if alpha <= 0.0 or smoothed_offset is None:
+    smoothed_offset = float(raw)
+  else:
+    smoothed_offset = alpha * float(smoothed_offset) + (1.0 - alpha) * float(raw)
+  return float(smoothed_offset)
+
+
+def clothing_hist(person: dict) -> np.ndarray | None:
+  """衣物特徵優先上半身（紫衣等）；沒有才用下半身。"""
+  up = person.get('hist_upper')
+  if up is not None:
+    return up
+  if person.get('hist') is not None:
+    return person['hist']
+  return person.get('hist_lower')
+
+
+def offset_from_cx(cx: float, frame_w: float) -> float:
+  return (cx / max(frame_w, 1.0)) * 2.0 - 1.0
+
+
 def extract_tracks(result, frame: np.ndarray) -> list[dict]:
-  """解析 YOLO track 結果為人物列表。"""
+  """解析 YOLO track 結果為人物列表（含腳優先 offset）。"""
   people: list[dict] = []
   if result.boxes is None or len(result.boxes) == 0:
     return people
   boxes = result.boxes
   n = len(boxes)
   ids = boxes.id
+  fw = float(frame.shape[1])
+  fh = float(frame.shape[0])
   for i in range(n):
     xyxy = boxes.xyxy[i].tolist()
     x1, y1, x2, y2 = [int(v) for v in xyxy]
-    cx = (x1 + x2) / 2.0
-    offset = (cx / max(float(FRAME_WIDTH), 1.0)) * 2.0 - 1.0
     tid = int(ids[i].item()) if ids is not None else None
     conf = float(boxes.conf[i].item()) if boxes.conf is not None else 0.0
     kpts = None
     if result.keypoints is not None and i < len(result.keypoints.data):
       kpts = result.keypoints.data[i]
     bbox = (x1, y1, x2, y2)
+    cx, aim_mode = aim_cx_and_mode(kpts, bbox, fw, fh)
+    offset = offset_from_cx(cx, fw)
+    up = upper_hsv_hist(frame, bbox)
+    low = lower_hsv_hist(frame, bbox)
     people.append(
         {
             'index': i,
             'track_id': tid,
             'bbox': bbox,
             'offset': offset,
+            'aim_cx': cx,
+            'aim_mode': aim_mode,
             'conf': conf,
             'kpts': kpts,
-            'hist': upper_hsv_hist(frame, bbox),
+            'hist_upper': up,
+            'hist_lower': low,
+            'hist': up if up is not None else low,
         }
     )
   return people
 
 
 def hand_raised(kpts) -> bool:
-  """單手手腕高於同側肩膀。"""
+  """單手手腕高於同側肩膀（門檻放寬，較易舉手鎖定）。"""
   if kpts is None:
     return False
   # 5/6 肩, 9/10 腕
   for sh_i, wr_i in ((5, 9), (6, 10)):
-    sh = fall._kp_xy(kpts, sh_i, min_conf=0.3)
-    wr = fall._kp_xy(kpts, wr_i, min_conf=0.3)
-    if sh and wr and wr[1] < sh[1] - 20:
+    sh = fall._kp_xy(kpts, sh_i, min_conf=0.20)
+    wr = fall._kp_xy(kpts, wr_i, min_conf=0.20)
+    if sh and wr and wr[1] < sh[1] - 12:
       return True
   return False
 
 
-def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict | None, str]:
-  """處理鎖定／手勢／HSV 重連。回傳 (target_person, lock_note)。"""
-  global locked_target_id, locked_target_hist, lock_request_center, gesture_raise_since
+def _uwb_dist_m(distance: float | None) -> float | None:
+  if distance is None:
+    return None
+  return float(distance) + float(UWB_DIST_OFFSET_M)
 
+
+def _set_lock_template(person: dict) -> None:
+  global locked_target_hist, locked_target_hist_upper
+  ch = clothing_hist(person)
+  locked_target_hist = ch
+  locked_target_hist_upper = person.get('hist_upper')
+
+
+def _remember_lock_pose(person: dict) -> None:
+  global last_lock_offset, last_lock_bbox, lock_miss_since
+  last_lock_offset = float(person.get('offset', 0.0))
+  last_lock_bbox = tuple(person['bbox']) if person.get('bbox') is not None else None
+  lock_miss_since = None
+
+
+def _person_lock_sim(person: dict) -> float:
+  """與鎖定衣物 HSV 模板相似度（無模板回 -1）。"""
+  if locked_target_hist is None:
+    return -1.0
+  return max(
+      hist_similarity(locked_target_hist, clothing_hist(person)),
+      hist_similarity(locked_target_hist_upper, person.get('hist_upper')),
+      hist_similarity(locked_target_hist, person.get('hist_lower')),
+  )
+
+
+def _pick_spatial_sticky(people: list[dict]) -> dict | None:
+  """微轉模糊常丟 track_id：人還在上次位置附近就立刻黏上，不必重跑辨識等待。"""
+  if not people or locked_target_id is None:
+    return None
+  cands: list[tuple[float, float, dict]] = []
+  for p in people:
+    if p.get('track_id') is None:
+      continue
+    pos_err = abs(float(p['offset']) - float(last_lock_offset))
+    bbox_err = _bbox_center_dist(
+        last_lock_bbox,
+        tuple(p['bbox']) if p.get('bbox') is not None else None,
+    )
+    if pos_err > 0.40 and bbox_err > 0.28:
+      continue
+    sim = _person_lock_sim(p)
+    cands.append((pos_err + 0.55 * bbox_err, sim, p))
+  if not cands:
+    return None
+  cands.sort(key=lambda x: (x[0], -x[1]))
+  # 多個人都近：優先位置最近；若第二名外觀明顯更像才換
+  best_err, best_sim, best_p = cands[0]
+  if len(cands) >= 2:
+    err2, sim2, p2 = cands[1]
+    if err2 - best_err < 0.08 and sim2 >= best_sim + 0.12 and sim2 >= HSV_REID_REACQUIRE:
+      return p2
+  return best_p
+
+
+def _bbox_center_dist(a: tuple[int, int, int, int] | None, b: tuple[int, int, int, int] | None) -> float:
+  if a is None or b is None:
+    return 1.0
+  ax = 0.5 * (a[0] + a[2])
+  ay = 0.5 * (a[1] + a[3])
+  bx = 0.5 * (b[0] + b[2])
+  by = 0.5 * (b[1] + b[3])
+  # 正規化到約 0~1.4（對角）
+  return min(1.5, ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5 / 640.0)
+
+
+def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict | None, str]:
+  """處理鎖定／手勢／HSV 重連。指定人還在就黏住，不因路人橫切改鎖。"""
+  global locked_target_id, locked_target_hist, lock_request_center, gesture_raise_since
+  global search_exhausted, locked_target_hist_upper, lock_miss_since
+
+  del frame
   note = 'unlocked'
   now = time.time()
 
@@ -505,9 +783,10 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
       best = min(people, key=lambda p: abs(p['offset']))
       if best['track_id'] is not None:
         locked_target_id = best['track_id']
-        locked_target_hist = best['hist']
+        _set_lock_template(best)
+        _remember_lock_pose(best)
         note = f'locked center id={locked_target_id}'
-        print(f'🎯 鎖定中央目標 ID={locked_target_id}', flush=True)
+        print(f'🎯 鎖定中央目標 ID={locked_target_id}（已存衣物 HSV）', flush=True)
       else:
         note = 'lock failed: no track id'
     else:
@@ -525,9 +804,10 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         gesture_raise_since.setdefault(tid, now)
         if now - gesture_raise_since[tid] >= GESTURE_LOCK_SECONDS:
           locked_target_id = tid
-          locked_target_hist = p['hist']
+          _set_lock_template(p)
+          _remember_lock_pose(p)
           note = f'gesture lock id={tid}'
-          print(f'✋ 手勢鎖定目標 ID={tid}', flush=True)
+          print(f'✋ 手勢鎖定目標 ID={tid}（已存衣物 HSV）', flush=True)
           gesture_raise_since.clear()
           break
       else:
@@ -537,9 +817,10 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         gesture_raise_since.pop(tid, None)
 
   if locked_target_id is None:
+    lock_miss_since = None
     return None, note if note != 'unlocked' else 'unlocked'
 
-  # track_id 命中：仍用 HSV 驗證，避免交叉／繞背時 ByteTrack 對調 ID
+  # track_id 還在：預設死黏（深色衣服／路人經過也不改鎖）
   id_hit = None
   for p in people:
     if p['track_id'] == locked_target_id:
@@ -548,19 +829,29 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
 
   if id_hit is not None:
     if locked_target_hist is None:
-      if id_hit['hist'] is not None:
-        locked_target_hist = id_hit['hist']
+      _set_lock_template(id_hit)
+      _remember_lock_pose(id_hit)
       return id_hit, f'locked id={locked_target_id}'
 
-    sim = hist_similarity(locked_target_hist, id_hit['hist'])
-    if sim < 0:
-      # 缺直方圖：暫信 ID，但不更新外觀
-      return id_hit, f'locked id={locked_target_id} (no hist)'
+    sim = max(
+        hist_similarity(locked_target_hist, clothing_hist(id_hit)),
+        hist_similarity(locked_target_hist_upper, id_hit.get('hist_upper')),
+        hist_similarity(locked_target_hist, id_hit.get('hist_lower')),
+    )
+    if LOCK_STICKY_ID:
+      # ID 仍在就死黏；門檻放寬更新模板，角度／光線變了也能跟上
+      if (
+          clothing_hist(id_hit) is not None
+          and sim >= min(HSV_REID_THRESHOLD, HSV_REID_REACQUIRE + 0.08)
+      ):
+        _set_lock_template(id_hit)
+      _remember_lock_pose(id_hit)
+      return id_hit, f'locked sticky id={locked_target_id} sim={sim:.2f}'
 
-    if sim >= HSV_ID_VERIFY:
-      # 外觀一致才更新模板，避免被路人污染
-      if id_hit['hist'] is not None and sim >= HSV_REID_THRESHOLD:
-        locked_target_hist = id_hit['hist']
+    if sim < 0 or sim >= HSV_ID_VERIFY:
+      if clothing_hist(id_hit) is not None and sim >= HSV_REID_THRESHOLD:
+        _set_lock_template(id_hit)
+      _remember_lock_pose(id_hit)
       return id_hit, f'locked id={locked_target_id}'
 
     print(
@@ -568,27 +859,85 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         f'(sim={sim:.2f} < {HSV_ID_VERIFY:.2f}) → 疑似對調，改 HSV 搜尋',
         flush=True,
     )
-    # 不 return：落入下方 Re-ID（也不用錯人更新 hist）
 
-  # ID 消失或外觀不符 → HSV 重連（搜尋中門檻較嚴）
+  # ID 暫時消失（微轉模糊常見）：人還在原位置 → 立刻位置黏住，不要每次重辨識
+  sticky = _pick_spatial_sticky(people)
+  if sticky is not None:
+    old = locked_target_id
+    new_id = sticky['track_id']
+    sim = _person_lock_sim(sticky)
+    locked_target_id = new_id
+    if sim >= max(0.20, HSV_REID_REACQUIRE * 0.75) and clothing_hist(sticky) is not None:
+      _set_lock_template(sticky)
+    _remember_lock_pose(sticky)
+    if old != new_id:
+      print(
+          f'📌 位置黏住 ID {old} → {new_id} '
+          f'(off={float(sticky["offset"]):+.2f} sim={sim:.2f})',
+          flush=True,
+      )
+    return sticky, f'pos-sticky {old}->{new_id} sim={sim:.2f}'
+
+  # 附近沒人：寬限內停住等（真的被擋住）
+  if lock_miss_since is None:
+    lock_miss_since = now
+  miss_for = now - lock_miss_since
+  if miss_for < LOCK_MISS_GRACE_SECONDS:
+    return None, (
+        f'locked id={locked_target_id} occluded hold '
+        f'{miss_for:.1f}s/{LOCK_MISS_GRACE_SECONDS:.1f}s'
+    )
+
+  # 寬限過後才 HSV 重認：偏好「還在上次位置附近」；單人近距離可更寬鬆
   if locked_target_hist is not None and people:
-    thr = HSV_REID_SEARCH if target_lost_since is not None else HSV_REID_THRESHOLD
-    scored = []
+    thr = HSV_REID_REACQUIRE
+    scored: list[tuple[float, float, dict]] = []
+    near_only: list[tuple[float, float, dict]] = []
     for p in people:
       if p['track_id'] is None:
         continue
-      sim = hist_similarity(locked_target_hist, p['hist'])
-      if sim >= thr:
-        scored.append((sim, p))
-    if scored:
-      scored.sort(key=lambda x: x[0], reverse=True)
-      best_sim, best_p = scored[0]
+      sim = max(
+          hist_similarity(locked_target_hist, clothing_hist(p)),
+          hist_similarity(locked_target_hist_upper, p.get('hist_upper')),
+          hist_similarity(locked_target_hist, p.get('hist_lower')),
+      )
+      pos_err = abs(float(p['offset']) - float(last_lock_offset))
+      bbox_err = _bbox_center_dist(last_lock_bbox, tuple(p['bbox']))
+      pos_score = 1.0 - min(1.0, 0.7 * pos_err + 0.5 * bbox_err)
+      in_black = abs(float(p['offset'])) <= abs(CENTER_DEADZONE)
+      if in_black:
+        local_thr = thr * 0.72
+      elif pos_err < 0.28:
+        local_thr = thr * 0.85
+      else:
+        local_thr = thr
+      if sim < local_thr:
+        if (in_black or pos_err < 0.22) and sim >= thr * 0.65:
+          near_only.append((sim + LOCK_POS_PENALTY * (pos_score - 0.5), sim, p))
+        continue
+      score = sim + LOCK_POS_PENALTY * (pos_score - 0.5)
+      if in_black:
+        score += 0.12
+      scored.append((score, sim, p))
+    pool = scored if scored else near_only
+    if pool:
+      pool.sort(key=lambda x: x[0], reverse=True)
+      best_score, best_sim, best_p = pool[0]
+      if len(pool) > 1 and (best_score - pool[1][0]) < HSV_REID_MARGIN:
+        return None, f'locked id={locked_target_id} LOST (ambiguous reid)'
+      if (
+          abs(float(best_p['offset']) - float(last_lock_offset)) > 0.55
+          and best_sim < HSV_REID_THRESHOLD
+      ):
+        return None, f'locked id={locked_target_id} LOST (reject far reid)'
       old = locked_target_id
       locked_target_id = best_p['track_id']
-      if best_p['hist'] is not None:
-        locked_target_hist = best_p['hist']
+      search_exhausted = False
+      if best_p.get('hist_upper') is not None and best_sim >= HSV_REID_REACQUIRE:
+        _set_lock_template(best_p)
+      _remember_lock_pose(best_p)
       print(
-          f'🔁 HSV Re-ID: {old} → {locked_target_id} '
+          f'🔁 HSV 衣物重認: {old} → {locked_target_id} '
           f'(sim={best_sim:.2f}, thr={thr:.2f})',
           flush=True,
       )
@@ -610,48 +959,257 @@ def _apply_front_tof_guard(cmd: str, tof_mm: int, tof_age: float) -> tuple[str, 
   return cmd, ''
 
 
-def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """目標短暫消失／轉角／遮擋：寬限 → 依最後方位搜 → 自轉 → 逾時停止。
-  （僅正前 VL53；搜尋 L/R/Z 不做側／後覆寫）"""
-  global target_lost_since, search_spin_since, search_exhausted, follow_recovery_note
+def _reset_steer_pulse() -> None:
+  global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
+  steer_latch = None
+  steer_latch_since = 0.0
+  turn_pulse_phase = 'burst'
+  turn_pulse_until = 0.0
+  turn_pulse_dir = None
 
+
+def _is_lower_body_aim(mode: str | None = None) -> bool:
+  m = aim_mode_note if mode is None else mode
+  return m in {'feet', 'knees', 'legs-box'}
+
+
+def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
+  """人在畫面：偏出死區才 L/R；一回到死區內立刻停轉。"""
+  global steer_latch, steer_latch_since, turn_pulse_phase, turn_pulse_until, turn_pulse_dir
+  global last_turn_cmd_at, last_center_cmd
+
+  # 只見下半身／腳還在畫面 → 不左右偏轉（等腳出畫才依離開方向微轉）
+  if FEET_INFRAME_NO_TURN and _is_lower_body_aim():
+    _reset_steer_pulse()
+    return None, f'lower-body in-frame hold (no turn) aim={aim_mode_note}'
+
+  enter = max(abs(CENTER_DEADZONE), 0.08)
+  # 停轉帶要夠寬：一進 EXIT 就停，避免單側輪慣性轉過中線又反向晃
+  stop_dz = min(max(abs(CENTER_EXIT), enter * 0.65), enter * 0.92)
+
+  # 最高優先：已在停轉帶 → 絕對不轉
+  if abs(offset) <= stop_dz:
+    _reset_steer_pulse()
+    return None, f'in-deadzone aim={aim_mode_note} off={offset:+.2f}'
+
+  if abs(offset) <= enter and steer_latch is None:
+    return None, f'in-deadzone aim={aim_mode_note} off={offset:+.2f}'
+
+  if steer_latch == 'L':
+    # 回到停轉帶、或已越過中央偏右 → 立刻停（防過衝）
+    if offset >= -stop_dz:
+      _reset_steer_pulse()
+      return None, f'stop-L aim={aim_mode_note} off={offset:+.2f}'
+    need = 'L'
+  elif steer_latch == 'R':
+    if offset <= stop_dz:
+      _reset_steer_pulse()
+      return None, f'stop-R aim={aim_mode_note} off={offset:+.2f}'
+    need = 'R'
+  else:
+    if offset < -enter:
+      steer_latch = 'L'
+      steer_latch_since = now
+      need = 'L'
+    elif offset > enter:
+      steer_latch = 'R'
+      steer_latch_since = now
+      need = 'R'
+    else:
+      return None, f'already centered ({aim_mode_note}) off={offset:+.2f}'
+
+  last_turn_cmd_at = now
+  last_center_cmd = need
+
+  # continuous：人進黑線才停（上面已判斷）
+  if TURN_MODE != 'pulse':
+    return need, f'center-first {need} zone aim={aim_mode_note} off={offset:+.2f}'
+
+  # pulse：轉 TURN_BURST → 停 TURN_SETTLE 看骨架／黑框確認
+  if turn_pulse_dir != need:
+    turn_pulse_dir = need
+    turn_pulse_phase = 'burst'
+    turn_pulse_until = now + max(0.2, TURN_BURST_SECONDS)
+
+  if now >= turn_pulse_until:
+    if turn_pulse_phase == 'burst':
+      turn_pulse_phase = 'settle'
+      turn_pulse_until = now + max(0.2, TURN_SETTLE_SECONDS)
+    else:
+      # 停看結束仍不在黑框 → 再轉 1 秒
+      turn_pulse_phase = 'burst'
+      turn_pulse_until = now + max(0.2, TURN_BURST_SECONDS)
+
+  if turn_pulse_phase == 'settle':
+    # 停看期間：人已進黑框 → 視為確認到位，結束轉向
+    if abs(offset) <= enter:
+      _reset_steer_pulse()
+      return None, f'settle confirm in-black-box off={offset:+.2f}'
+    left = max(0.0, turn_pulse_until - now)
+    return 'S', (
+        f'center-first settle {left:.1f}s look-skel '
+        f'after {need} off={offset:+.2f}'
+    )
+  return need, f'center-first {need} pulse aim={aim_mode_note} off={offset:+.2f}'
+
+
+def _update_person_exit_side(offset: float) -> None:
+  """追蹤指定人在畫面左／右；回中間會標記 recentered。"""
+  global person_clear_side, person_recentered, last_bias_dir
+  enter = max(0.08, abs(EXIT_SIDE_ENTER))
+  # 回中間（用 EXIT 內層，表示已置中過）
+  if abs(offset) <= max(0.06, abs(CENTER_EXIT) * 0.85):
+    person_recentered = True
+    return
+  if offset <= -enter:
+    person_clear_side = 'L'
+    person_recentered = False
+    last_bias_dir = 'L'
+  elif offset >= enter:
+    person_clear_side = 'R'
+    person_recentered = False
+    last_bias_dir = 'R'
+
+
+def _bias_dir_from_last_seen(now: float | None = None) -> str:
+  """失去目標時決定搜尋側：永遠回傳 L 或 R。
+
+  優先：指定人曾明確在右／左，且之後沒回到中間就出畫 → 判定往該側離開。
+  """
+  if now is None:
+    now = time.time()
+
+  # 1) 人在右側（或左側）走出畫面、沒回中間 → 直接判該側
+  if person_clear_side in {'L', 'R'} and not person_recentered:
+    return person_clear_side
+
+  # 2) 最後位置仍明顯偏左／右
+  if last_seen_offset <= -EXIT_SIDE_ENTER:
+    return 'L'
+  if last_seen_offset >= EXIT_SIDE_ENTER:
+    return 'R'
+
+  recent = [o for t, o in offset_history if (now - t) <= 0.7]
+  if len(recent) >= 2:
+    first_side = None
+    last_side = None
+    for o in recent:
+      if o < -0.06:
+        side = 'L'
+      elif o > 0.06:
+        side = 'R'
+      else:
+        continue
+      if first_side is None:
+        first_side = side
+      last_side = side
+    if first_side and last_side and first_side != last_side:
+      return last_side
+    delta = recent[-1] - recent[0]
+    if (
+        last_center_cmd == 'R'
+        and (now - last_turn_cmd_at) < 2.0
+        and delta < -0.04
+    ):
+      return 'L'
+    if (
+        last_center_cmd == 'L'
+        and (now - last_turn_cmd_at) < 2.0
+        and delta > 0.04
+    ):
+      return 'R'
+
+  # 3) 剛置中過衝：含糊位置時往轉向反側找
+  if person_recentered and last_center_cmd in {'L', 'R'} and (now - last_turn_cmd_at) < 2.5:
+    if abs(last_seen_offset) < 0.35:
+      return 'L' if last_center_cmd == 'R' else 'R'
+
+  if person_clear_side in {'L', 'R'}:
+    return person_clear_side
+  if last_seen_offset < -0.02:
+    return 'L'
+  if last_seen_offset > 0.02:
+    return 'R'
+  if last_bias_dir in {'L', 'R'}:
+    return last_bias_dir
+  if last_center_cmd in {'L', 'R'}:
+    return last_center_cmd
+  return 'L'
+
+
+def _search_spin_dir_cmd(now: float | None = None) -> str:
+  """依失去前方位選正轉 Z 或反轉 V。"""
+  bias = search_bias_cmd or _bias_dir_from_last_seen(now)
+  if bias == 'R':
+    return 'V'
+  return 'Z'
+
+
+def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
+  """目標丟失：往最後偵測方向 L/R 微轉（不自轉）；轉→停看→再轉。"""
+  global target_lost_since, follow_recovery_note, search_spin_since, search_bias_cmd
+  global feet_exit_dir, search_spin_phase, search_spin_until, search_exhausted
+
+  _reset_steer_pulse()
   if target_lost_since is None:
     target_lost_since = now
-    search_spin_since = None
+    search_spin_since = now
+    search_exhausted = False
+    # 優先腳離開方向，否則最後看到的左右
+    search_bias_cmd = (
+        feet_exit_dir
+        if feet_exit_dir in {'L', 'R'}
+        else _bias_dir_from_last_seen(now)
+    )
+    if search_bias_cmd not in {'L', 'R'}:
+      search_bias_cmd = 'L'
+    search_spin_phase = 'burst'
+    search_spin_until = now + max(0.2, LOST_BIAS_BURST_SECONDS)
+    print(
+        f'🔎 lost → micro-bias {search_bias_cmd} '
+        f'(off={last_seen_offset:+.2f} feet={last_aim_lower})',
+        flush=True,
+    )
 
   if search_exhausted:
-    follow_recovery_note = 'search exhausted: hold S (re-acquire or unlock)'
+    follow_recovery_note = 'lost bias done: hold S'
     return 'S', follow_recovery_note, False
 
   lost_for = now - target_lost_since
-
-  # 情境7：寬限內先停，給 YOLO／Re-ID 機會
   if lost_for < LOST_GRACE_SECONDS:
     follow_recovery_note = f'lost grace {lost_for:.1f}s hold'
     return 'S', follow_recovery_note, False
 
-  # 情境3／4：先往「最後看到的方位」轉
-  bias_for = lost_for - LOST_GRACE_SECONDS
-  if bias_for < SEARCH_BIAS_SECONDS:
-    if last_seen_offset < -0.05:
-      follow_recovery_note = 'search bias L (last offset)'
-      return 'L', follow_recovery_note, False
-    if last_seen_offset > 0.05:
-      follow_recovery_note = 'search bias R (last offset)'
-      return 'R', follow_recovery_note, False
-
-  # 全域自轉；逾時停止（無 AOA；單顆無後方防護）
-  if search_spin_since is None:
-    search_spin_since = now
-  spun = now - search_spin_since
-  if spun >= Z_TIMEOUT_SECONDS:
+  after = lost_for - LOST_GRACE_SECONDS
+  bias_window = max(FEET_EXIT_BIAS_SECONDS, SEARCH_BIAS_SECONDS)
+  if after >= bias_window:
     search_exhausted = True
-    follow_recovery_note = f'Z timeout {spun:.0f}s -> S'
+    follow_recovery_note = f'lost bias timeout {after:.0f}s → S'
     print(f'⚠️ {follow_recovery_note}', flush=True)
     return 'S', follow_recovery_note, False
 
-  follow_recovery_note = f'search spin {spun:.1f}s'
-  return 'Z', follow_recovery_note, False
+  # 與跟隨相同：轉 1s → 停 1s 看骨架（停看時由 soft-lock／HSV 確認指定人）
+  if now >= search_spin_until:
+    if search_spin_phase == 'burst':
+      search_spin_phase = 'settle'
+      search_spin_until = now + max(0.2, LOST_BIAS_SETTLE_SECONDS)
+    else:
+      search_spin_phase = 'burst'
+      search_spin_until = now + max(0.2, LOST_BIAS_BURST_SECONDS)
+
+  if search_spin_phase == 'settle':
+    left = max(0.0, search_spin_until - now)
+    follow_recovery_note = (
+        f'lost settle {left:.1f}s look-skel after {search_bias_cmd} '
+        f'({after:.1f}s)'
+    )
+    return 'S', follow_recovery_note, False
+
+  follow_recovery_note = (
+      f'lost bias {search_bias_cmd} '
+      f'{max(0.0, search_spin_until - now):.1f}s ({after:.1f}s)'
+  )
+  return search_bias_cmd, follow_recovery_note, False
 
 
 def _stuck_recover(
@@ -691,6 +1249,52 @@ def _stuck_recover(
   return 'S', follow_recovery_note
 
 
+def _follow_centered_motion(
+    offset: float,
+    distance: float | None,
+    dist_ok: bool,
+    prev_forward: bool,
+    now: float,
+    tag: str,
+    tof_mm: int = 8190,
+    tof_age: float = 999.0,
+) -> tuple[str, str, bool]:
+  """人在畫面：先慢速差速轉到置中；置中後才依距離 F。只見腳可置中但不前進。"""
+  turn_cmd, turn_note = _center_first_turn(offset, now)
+  if turn_cmd is not None:
+    # 畫面內置中用 L/R（兩輪同向慢轉）；不是 Z 自轉
+    return turn_cmd, f'{tag} {turn_note}', False
+
+  fwd_gate = min(abs(FORWARD_OFFSET_MAX), abs(CENTER_DEADZONE))
+  if abs(offset) > fwd_gate:
+    return 'S', f'{tag} wait-center off={offset:+.2f} aim={aim_mode_note}', False
+
+  since_turn = now - last_turn_cmd_at if last_turn_cmd_at else 999.0
+  if since_turn < FORWARD_AFTER_TURN_SECONDS:
+    left = FORWARD_AFTER_TURN_SECONDS - since_turn
+    return 'S', f'{tag} post-turn hold {left:.2f}s (no F yet)', False
+
+  # 只見腳／下半身仍在畫面：不前進（偏轉已在 _center_first_turn 關掉）
+  if _is_lower_body_aim():
+    return 'S', f'{tag} lower-body in-frame hold aim={aim_mode_note}', False
+
+  dist = _uwb_dist_m(distance) if dist_ok else None
+  tof_blocks = _tof_fresh(tof_age) and int(tof_mm) < FOLLOW_TOF_STOP_MM
+  if tof_blocks:
+    return 'S', f'{tag} ToF {tof_mm}mm < {FOLLOW_TOF_STOP_MM} stop F', False
+
+  if dist is None:
+    return 'S', f'{tag} centered UWB stale -> S', False
+  # 先判停止：≤STOP 必停（避免 UWB 偏大時一直 F 到 1.x m）
+  if dist <= STOP_DIST:
+    return 'S', f'{tag} stop dist {dist:.2f}m ≤ {STOP_DIST:.2f}m', False
+  if dist >= START_DIST:
+    return 'F', f'{tag} go dist {dist:.2f}m ≥ {START_DIST:.2f}m', True
+  if prev_forward and dist > STOP_DIST:
+    return 'F', f'{tag} band keep F {dist:.2f}m', True
+  return 'S', f'{tag} band keep S {dist:.2f}m', False
+
+
 def decide_command(
     has_person: bool,
     offset: float,
@@ -703,70 +1307,132 @@ def decide_command(
     tof_mm: int = 8190,
     tof_age: float = 999.0,
     now: float | None = None,
+    people_visible: int = 0,
+    nearest_offset: float = 0.0,
+    nearest_hsv_sim: float = -1.0,
+    zone_hsv_sim: float = -1.0,
+    zone_offset: float | None = None,
 ) -> tuple[str, str, bool]:
-  global last_seen_offset, target_lost_since, search_spin_since
+  global last_seen_offset, last_bias_dir, target_lost_since, search_spin_since
   global search_exhausted, stuck_forward_since, stuck_dist_ref, follow_recovery_note
+  global follow_engage_at, search_bias_cmd, search_spin_flipped
+  global person_clear_side, person_recentered
+  global turn_pulse_phase, turn_pulse_until, turn_pulse_dir
 
   if now is None:
     now = time.time()
 
+  # 正規化左右（鏡頭鏡像時 OFFSET_SIGN=-1）
+  sign = OFFSET_SIGN if OFFSET_SIGN != 0 else 1.0
+  offset = float(offset) * sign
+  nearest_offset = float(nearest_offset) * sign
+  if zone_offset is not None:
+    zone_offset = float(zone_offset) * sign
+
   if fall_emergency:
     follow_recovery_note = ''
+    _reset_steer_pulse()
     return 'X', 'FALL confirmed -> E-STOP', False
 
   if not following:
     target_lost_since = None
     search_spin_since = None
+    search_bias_cmd = None
     search_exhausted = False
     stuck_forward_since = None
     follow_recovery_note = ''
+    follow_engage_at = None
+    _reset_steer_pulse()
     return 'S', 'follow OFF (preview)', False
 
   if need_lock:
+    _reset_steer_pulse()
     return 'S', 'follow ON but no TARGET lock', False
 
   dist_ok = distance is not None and dist_age <= UWB_STALE_SECONDS
 
-  # 鎖定中但畫面丟目標 → 復原流程（非立刻 Z）
+  # 開啟跟隨後短暫穩定（整段強制 S，不再例外放行轉向）
+  if follow_engage_at is not None and (now - follow_engage_at) < FOLLOW_SETTLE_SECONDS:
+    settle_left = FOLLOW_SETTLE_SECONDS - (now - follow_engage_at)
+    return 'S', f'follow settle {settle_left:.1f}s hold', False
+
+  # 鎖定目標暫時 LOST
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
-    return _recover_when_target_lost(now)
+    # 真的附近沒人：寬限內停住。人還在附近時 resolve 應已位置黏住，這裡當後備
+    if (
+        lock_miss_since is not None
+        and (now - lock_miss_since) < LOCK_MISS_GRACE_SECONDS
+        and people_visible <= 0
+    ):
+      left = LOCK_MISS_GRACE_SECONDS - (now - lock_miss_since)
+      follow_recovery_note = f'lock occluded hold {left:.1f}s'
+      return 'S', follow_recovery_note, False
+    # 畫面有骨架：先確認是不是指定人；不是就繼續往最後方向微轉
+    if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
+      use_off = None
+      use_note = ''
+      lost_searching = target_lost_since is not None
+      near_pos = abs(float(nearest_offset) - float(last_lock_offset)) <= 0.40
+      hsv_ok_zone = zone_offset is not None and zone_hsv_sim >= HSV_REID_REACQUIRE
+      hsv_ok_near = nearest_hsv_sim >= HSV_REID_REACQUIRE
+      if hsv_ok_zone:
+        use_off = float(zone_offset)
+        use_note = f'verify target sim={zone_hsv_sim:.2f} off={use_off:+.2f}'
+      elif hsv_ok_near:
+        use_off = float(nearest_offset)
+        use_note = f'verify target sim={nearest_hsv_sim:.2f} off={use_off:+.2f}'
+      elif near_pos and not lost_searching:
+        # 尚未進入「丟失搜尋」：微轉中 ID 跳動可用位置連續
+        use_off = float(nearest_offset)
+        use_note = f'pos-keep hsv={nearest_hsv_sim:.2f} off={use_off:+.2f}'
+      else:
+        # 有人體但不是指定人（或丟失搜尋中不夠像）→ 繼續微轉
+        follow_recovery_note = (
+            f'skel not-target z={zone_hsv_sim:.2f} n={nearest_hsv_sim:.2f} '
+            f'→ keep bias'
+        )
+        return _recover_when_target_lost(now)
 
-  # 重新看到指定人：清搜尋狀態
-  last_seen_offset = float(offset)
-  target_lost_since = None
-  search_spin_since = None
-  search_exhausted = False
-  follow_recovery_note = ''
-
-  if offset < -CENTER_DEADZONE:
-    cmd, status, nxt = 'L', f'turn LEFT (offset={offset:+.2f})', prev_forward
-  elif offset > CENTER_DEADZONE:
-    cmd, status, nxt = 'R', f'turn RIGHT (offset={offset:+.2f})', prev_forward
-  elif not dist_ok:
-    cmd, status, nxt = 'S', 'centered but UWB stale -> stop', False
-  else:
-    assert distance is not None
-    if distance >= START_DIST:
-      cmd, status, nxt = 'F', f'centered dist {distance:.2f}m -> forward', True
-    elif distance < STOP_DIST:
-      cmd, status, nxt = 'S', f'centered dist {distance:.2f}m -> stop', False
-    elif prev_forward:
-      cmd, status, nxt = 'F', f'centered band {distance:.2f}m -> keep F', True
+      follow_recovery_note = use_note
+      last_seen_offset = use_off
+      offset_history.append((now, last_seen_offset))
+      _update_person_exit_side(last_seen_offset)
+      target_lost_since = None
+      search_spin_since = None
+      search_bias_cmd = None
+      search_spin_flipped = False
+      search_exhausted = False
+      cmd, status, nxt = _follow_centered_motion(
+          use_off, distance, dist_ok, prev_forward, now, 'soft',
+          tof_mm=tof_mm, tof_age=tof_age,
+      )
     else:
-      cmd, status, nxt = 'S', f'centered band {distance:.2f}m -> keep S', False
+      return _recover_when_target_lost(now)
+  else:
+    last_seen_offset = float(offset)
+    offset_history.append((now, last_seen_offset))
+    _update_person_exit_side(last_seen_offset)
+    target_lost_since = None
+    search_spin_since = None
+    search_bias_cmd = None
+    search_spin_flipped = False
+    search_exhausted = False
+    follow_recovery_note = ''
+    cmd, status, nxt = _follow_centered_motion(
+        offset, distance, dist_ok, prev_forward, now, 'lock',
+        tof_mm=tof_mm, tof_age=tof_age,
+    )
 
-  # 正前 ToF：前進過近則停
   guarded, gnote = _apply_front_tof_guard(cmd, tof_mm, tof_age)
   if gnote:
     status = f'{status} | {gnote}'
     follow_recovery_note = gnote
   cmd = guarded
   if cmd != 'F':
-    nxt = False if cmd in {'S', 'X', 'Z'} else prev_forward
+    nxt = False if cmd in {'S', 'X', 'Z', 'V'} else prev_forward
 
-  # 情境5：前進卡住推估（單顆無側向）
   stuck_cmd, snote = _stuck_recover(cmd, distance, dist_ok, now)
   if snote:
     status = f'{status} | {snote}'
@@ -882,9 +1548,13 @@ def draw_people(
     is_tgt = target is not None and p is target
     if is_tgt:
       cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+      aim_cx = int(p.get('aim_cx', (x1 + x2) / 2))
+      aim_mode = str(p.get('aim_mode', 'body'))
+      cv2.circle(frame, (aim_cx, min(frame.shape[0] - 8, y2 - 6)), 6, (0, 255, 255), -1)
+      cv2.line(frame, (aim_cx, y1), (aim_cx, y2), (0, 255, 255), 1)
       cv2.putText(
-          frame, '已鎖定', (x1, max(22, y1 - 10)),
-          cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA,
+          frame, f'LOCK {aim_mode}', (x1, max(22, y1 - 10)),
+          cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2, cv2.LINE_AA,
       )
       # 畫鎖定目標骨架
       kpts = p['kpts']
@@ -942,15 +1612,22 @@ def draw_hud(
   del has_person, offset, distance, dist_age, status, fall_txt, lock_txt, tof_mm
   h, w = frame.shape[:2]
   cx = w // 2
-  half = int(CENTER_DEADZONE * (w / 2))
+  half_enter = int(CENTER_DEADZONE * (w / 2))
+  half_exit = int(CENTER_EXIT * (w / 2))
 
-  cv2.line(frame, (cx - half, 0), (cx - half, h), (70, 70, 70), 1)
-  cv2.line(frame, (cx + half, 0), (cx + half, h), (70, 70, 70), 1)
+  # 外側灰線＝開始轉（DEADZONE）；內側黑線＝停轉（EXIT）
+  cv2.line(frame, (cx - half_enter, 0), (cx - half_enter, h), (120, 120, 120), 2)
+  cv2.line(frame, (cx + half_enter, 0), (cx + half_enter, h), (120, 120, 120), 2)
+  cv2.line(frame, (cx - half_exit, 0), (cx - half_exit, h), (40, 40, 40), 4)
+  cv2.line(frame, (cx + half_exit, 0), (cx + half_exit, h), (40, 40, 40), 4)
   cv2.line(frame, (cx, 0), (cx, h), (0, 220, 255), 1)
 
   follow_zh = '跟隨中' if following else '待機'
   fall_zh = '跌倒偵測' if detecting else ''
-  cmd_map = {'F': '前進', 'L': '左轉', 'R': '右轉', 'Z': '搜尋', 'S': '停止', 'X': '急停'}
+  cmd_map = {
+      'F': '前進', 'B': '倒退', 'L': '微左', 'R': '微右',
+      'A': '左轉', 'D': '右轉', 'Z': '正轉', 'V': '反轉', 'S': '停止', 'X': '急停',
+  }
   cmd_zh = cmd_map.get(cmd, cmd)
   parts = [follow_zh]
   if fall_zh:
@@ -1037,7 +1714,7 @@ def control_loop() -> None:
           persist=True,
           tracker=TRACKER_CFG,
           imgsz=YOLO_IMGSZ,
-          conf=0.5,
+          conf=YOLO_CONF,
           verbose=False,
       )
       result = results[0]
@@ -1047,9 +1724,29 @@ def control_loop() -> None:
       annotated = frame.copy()
       annotated = draw_people(annotated, people, locked_target_id, target)
 
+      global aim_mode_note, smoothed_offset, last_aim_lower, feet_exit_dir
       has_person = target is not None
-      offset = float(target['offset']) if target else 0.0
-      bbox = target['bbox'] if target else None
+      if target is not None:
+        offset = _smooth_offset(float(target['offset']))
+        aim_mode_note = str(target.get('aim_mode') or 'body')
+        bbox = target['bbox']
+        if _is_lower_body_aim(aim_mode_note):
+          last_aim_lower = True
+          if offset < -0.08:
+            feet_exit_dir = 'L'
+          elif offset > 0.08:
+            feet_exit_dir = 'R'
+        else:
+          last_aim_lower = False
+          feet_exit_dir = None
+      else:
+        smoothed_offset = None
+        offset = 0.0
+        # 下半身／腳剛從畫面消失 → 留下離開方向供微轉
+        if last_aim_lower and feet_exit_dir not in {'L', 'R'}:
+          feet_exit_dir = _bias_dir_from_last_seen(time.time())
+        aim_mode_note = 'lost'
+        bbox = None
 
       pose = None
       if target is not None and target['kpts'] is not None:
@@ -1096,6 +1793,24 @@ def control_loop() -> None:
         )
 
       need_lock = locked is None
+      nearest_off = 0.0
+      nearest_sim = -1.0
+      zone_off = None
+      zone_sim = -1.0
+      if people:
+        # soft-lock：靠近上次鎖定位置／最後方位，不要撿橫切過中央的路人
+        ref = float(last_lock_offset if locked_target_id is not None else last_seen_offset)
+        nearest_p = min(people, key=lambda p: abs(float(p['offset']) - ref))
+        nearest_off = _smooth_offset(float(nearest_p['offset']))
+        nearest_sim = _person_lock_sim(nearest_p)
+        # 黑框內最佳衣物相似度（停看確認指定人）
+        zone_people = [
+            p for p in people if abs(float(p['offset'])) <= abs(CENTER_DEADZONE)
+        ]
+        if zone_people:
+          best_z = max(zone_people, key=_person_lock_sim)
+          zone_sim = _person_lock_sim(best_z)
+          zone_off = float(best_z['offset'])
       cmd, status, next_forward = decide_command(
           has_person,
           offset,
@@ -1108,7 +1823,18 @@ def control_loop() -> None:
           tof_mm=tof_snapshot,
           tof_age=tof_age,
           now=now,
+          people_visible=len(people),
+          nearest_offset=nearest_off,
+          nearest_hsv_sim=nearest_sim,
+          zone_hsv_sim=zone_sim,
+          zone_offset=zone_off,
       )
+      if following and cmd in {'L', 'R', 'Z', 'V'}:
+        print(
+            f'🧭 cmd={cmd} off={offset:+.2f} nearest={nearest_off:+.2f} '
+            f'lock={has_person} people={len(people)} | {status}',
+            flush=True,
+        )
 
       # 手動遙控：跟隨 OFF 時才生效；X 永遠可急停
       if man_cmd and now <= man_until:
@@ -1132,8 +1858,9 @@ def control_loop() -> None:
         motor.send('X', force=True)
         next_forward = False
       elif following:
-        motor.send(cmd)
-      elif man_cmd and now <= man_until and man_cmd in {'F', 'L', 'R', 'S', 'X', 'Z'}:
+        # Z/V pulse 短促：force 確保每幀都送，不被節流吃掉
+        motor.send(cmd, force=(cmd in {'Z', 'V', 'S', 'X'}))
+      elif man_cmd and now <= man_until and man_cmd in {'F', 'B', 'L', 'R', 'A', 'D', 'S', 'X', 'Z', 'V'}:
         motor.send(cmd, force=True)
         if man_cmd in {'S', 'X'}:
           next_forward = False
@@ -1299,6 +2026,7 @@ INDEX_HTML = """
     .aside { display: flex; flex-direction: column; gap: 12px; }
     .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-width: 260px; }
     .pad .spacer { visibility: hidden; }
+    .pad button[data-hold] { touch-action: none; user-select: none; }
     .metric-big {
       font-size: 2rem; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: .02em;
     }
@@ -1362,12 +2090,14 @@ INDEX_HTML = """
           <p class="metric-sub" style="margin:0 0 10px">跟隨開啟時方向鍵停用；緊急煞停永遠可用</p>
           <div class="pad">
             <span class="spacer"></span>
-            <button id="btnF" class="on" onmousedown="hold('F')" onmouseup="releaseHold()" ontouchstart="hold('F')" ontouchend="releaseHold()">前進</button>
+            <button id="btnF" class="on" data-hold="F">前進</button>
             <span class="spacer"></span>
-            <button id="btnL" class="accent" onmousedown="hold('L')" onmouseup="releaseHold()" ontouchstart="hold('L')" ontouchend="releaseHold()">左轉</button>
+            <button id="btnL" class="accent" data-hold="A">左轉</button>
             <button id="btnS" class="ghost" onclick="tap('S')">停止</button>
-            <button id="btnR" class="accent" onmousedown="hold('R')" onmouseup="releaseHold()" ontouchstart="hold('R')" ontouchend="releaseHold()">右轉</button>
-            <span class="spacer"></span>
+            <button id="btnR" class="accent" data-hold="D">右轉</button>
+            <button id="btnZ" class="accent" data-hold="Z">正轉</button>
+            <button id="btnB" class="ghost" data-hold="B">倒退</button>
+            <button id="btnV" class="accent" data-hold="V">反轉</button>
             <button class="off" onclick="tap('X')">緊急煞停</button>
             <span class="spacer"></span>
           </div>
@@ -1409,37 +2139,58 @@ INDEX_HTML = """
   </main>
   <script>
     const AVOID = {{ avoid }};
-    const CMD_ZH = {F:'前進', L:'左轉', R:'右轉', Z:'搜尋中', S:'停止', X:'緊急煞停'};
+    const CMD_ZH = {F:'前進', B:'倒退', L:'微左', R:'微右', A:'左轉', D:'右轉', Z:'正轉', V:'反轉', S:'停止', X:'緊急煞停'};
     let holdTimer = null;
     let following = false;
 
-    async function api(path, method='GET', body=null) {
+    let holdActive = null; // 目前按住的命令
+    async function api(path, method='GET', body=null, doRefresh=true) {
       const opt = { method };
       if (body) {
         opt.headers = {'Content-Type': 'application/json'};
         opt.body = JSON.stringify(body);
       }
       await fetch(path, opt);
-      refresh();
+      // 按住期間不要每次 refresh，避免 DOM 更新弄丟 pointer → 提早變 S／像直行
+      if (doRefresh) refresh();
     }
     async function tap(cmd) {
       await api('/api/manual_cmd', 'POST', {cmd, hold_ms: 200});
     }
     function hold(cmd) {
       if (following && cmd !== 'X') return;
-      api('/api/manual_cmd', 'POST', {cmd, hold_ms: 400});
+      holdActive = cmd;
+      const ms = 900;
+      api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms}, false);
       if (holdTimer) clearInterval(holdTimer);
       holdTimer = setInterval(() => {
-        api('/api/manual_cmd', 'POST', {cmd, hold_ms: 400});
-      }, 250);
+        if (holdActive !== cmd) return;
+        api('/api/manual_cmd', 'POST', {cmd, hold_ms: ms}, false);
+      }, 200);
     }
     function releaseHold() {
       if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
-      api('/api/manual_cmd', 'POST', {cmd: 'S', hold_ms: 150});
+      holdActive = null;
+      api('/api/manual_cmd', 'POST', {cmd: 'S', hold_ms: 250}, true);
     }
+    // pointer：只在真正 pointerup／cancel 鬆手；不要聽 lostpointercapture（手機常誤觸）
+    document.querySelectorAll('[data-hold]').forEach((el) => {
+      const cmd = el.getAttribute('data-hold');
+      el.addEventListener('pointerdown', (e) => {
+        if (e.button != null && e.button !== 0) return;
+        e.preventDefault();
+        try { el.setPointerCapture(e.pointerId); } catch (_) {}
+        hold(cmd);
+      });
+      el.addEventListener('pointerup', (e) => {
+        e.preventDefault();
+        releaseHold();
+      });
+      el.addEventListener('pointercancel', () => releaseHold());
+    });
     function setManualEnabled(on) {
       following = on;
-      ['btnF','btnL','btnR'].forEach(id => {
+      ['btnF','btnB','btnL','btnR','btnZ','btnV'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = on;
       });
@@ -1574,22 +2325,33 @@ def media_files(subpath: str):
 
 @app.route('/start_follow')
 def start_follow():
-  global is_following
+  global is_following, follow_engage_at, search_exhausted
+  global target_lost_since, search_spin_since, search_bias_cmd
   with state_lock:
     is_following = True
-  for _ in range(5):
-    motor.send('Z', force=True)
-    time.sleep(0.05)
-  print(f'▶️ 開啟跟隨｜via_uwb={MOTOR_VIA_UWB}', flush=True)
+    follow_engage_at = time.time()
+    search_exhausted = False
+    target_lost_since = None
+    search_spin_since = None
+    search_bias_cmd = None
+  _reset_steer_pulse()
+  # 開啟跟隨先停穩，不要再送測試自轉 Z（舊版會一開跟隨就左轉丟目標）
+  motor.send('S', force=True)
+  print(
+      f'▶️ 開啟跟隨｜settle={FOLLOW_SETTLE_SECONDS:.1f}s｜via_uwb={MOTOR_VIA_UWB}',
+      flush=True,
+  )
   return jsonify({'ok': True, 'following': True})
 
 
 @app.route('/stop_follow')
 def stop_follow():
-  global is_following, manual_cmd
+  global is_following, manual_cmd, follow_engage_at
   with state_lock:
     is_following = False
     manual_cmd = None
+    follow_engage_at = None
+  _reset_steer_pulse()
   motor.send('S', force=True)
   print('⏹️ 停止跟隨', flush=True)
   return jsonify({'ok': True, 'following': False})
@@ -1627,19 +2389,31 @@ def api_lock_center():
 
 @app.route('/api/unlock_target', methods=['POST', 'GET'])
 def api_unlock_target():
-  global locked_target_id, locked_target_hist, gesture_raise_since
-  global target_lost_since, search_spin_since, search_exhausted
+  global locked_target_id, locked_target_hist, locked_target_hist_upper, gesture_raise_since
+  global target_lost_since, search_spin_since, search_exhausted, search_bias_cmd
   global stuck_forward_since, stuck_dist_ref, follow_recovery_note
+  global lock_miss_since, last_lock_offset, last_lock_bbox
+  global person_clear_side, person_recentered, last_aim_lower, feet_exit_dir
   with state_lock:
     locked_target_id = None
     locked_target_hist = None
+    locked_target_hist_upper = None
     gesture_raise_since.clear()
     target_lost_since = None
     search_spin_since = None
+    search_bias_cmd = None
     search_exhausted = False
     stuck_forward_since = None
     stuck_dist_ref = None
     follow_recovery_note = ''
+    lock_miss_since = None
+    last_lock_offset = 0.0
+    last_lock_bbox = None
+    person_clear_side = None
+    person_recentered = True
+    last_aim_lower = False
+    feet_exit_dir = None
+  _reset_steer_pulse()
   print('🔓 已解除目標鎖定', flush=True)
   return jsonify({'ok': True, 'locked_target_id': None})
 
@@ -1649,7 +2423,7 @@ def api_manual_cmd():
   global manual_cmd, manual_cmd_until
   data = request.get_json(silent=True) or {}
   cmd = str(data.get('cmd', 'S')).upper()[:1]
-  if cmd not in {'F', 'L', 'R', 'Z', 'S', 'X'}:
+  if cmd not in {'F', 'B', 'L', 'R', 'A', 'D', 'Z', 'V', 'S', 'X'}:
     return jsonify({'ok': False, 'error': 'invalid cmd'}), 400
   hold_ms = float(data.get('hold_ms', 300))
   hold_ms = max(80.0, min(hold_ms, 2000.0))
@@ -1724,6 +2498,16 @@ def status():
 if __name__ == '__main__':
   print(f'=== APP_VERSION={APP_VERSION} ===', flush=True)
   print(f'=== FILE={Path(__file__).resolve()} ===', flush=True)
+  print(
+      f'=== FOLLOW START={START_DIST:g}m STOP={STOP_DIST:g}m '
+      f'UWB_OFFSET={UWB_DIST_OFFSET_M:g} ToF_STOP={FOLLOW_TOF_STOP_MM}mm ===',
+      flush=True,
+  )
+  print(
+      f'=== CAMERA {FRAME_WIDTH}x{FRAME_HEIGHT} YOLO_IMGSZ={YOLO_IMGSZ} '
+      f'conf={YOLO_CONF:g} ===',
+      flush=True,
+  )
   print(f'=== FALL_SENSITIVITY={fall.FALL_SENSITIVITY:g} ===', flush=True)
   print(f'=== TRACKER={TRACKER_CFG} VL53=front-only AVOID_MM={AVOID_MM} ===', flush=True)
   uwb_reader.start()
