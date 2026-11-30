@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-zone-turn'
+APP_VERSION = 'fall-follow-2026-11-30-pulse-verify'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -68,17 +68,15 @@ UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
 FOLLOW_TOF_STOP_MM = int(os.getenv('FOLLOW_TOF_STOP_MM', '1600'))
 # ===== 置中優先：人在畫面內先慢速轉到中央，再談前進 =====
 # 黑線＝DEADZONE（偏出才開始轉）；內層灰線＝EXIT（進入就停轉，防過衝左右晃）
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.26'))  # 置中黑線變窄
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.20'))  # 對應變窄的停轉帶
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.30'))  # 黑框（疑似指定人確認區）
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.22'))
 FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.18'))
 FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
 FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
 # 平滑太重會讓過衝後 last_seen 還停在舊側
 OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.35'))
-# （舊）秒數切段已不用：continuous 改看人是否進黑線死區才停轉
 CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '1.20'))
 CONT_SETTLE_SECONDS = float(os.getenv('CONT_SETTLE_SECONDS', '0.35'))
-# 判定指定人在左／右：|offset| 超過此值算「明確在該側」
 EXIT_SIDE_ENTER = float(os.getenv('EXIT_SIDE_ENTER', '0.16'))
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
@@ -86,10 +84,10 @@ SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in
     'False',
 }
 OFFSET_SIGN = float(os.getenv('OFFSET_SIGN', '1'))  # 鏡像鏡頭改 -1
-# continuous：持續 L/R 直到進死區；pulse：短轉→停看→再微調
-TURN_MODE = os.getenv('TURN_MODE', 'continuous').strip().lower() or 'continuous'
-TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '0.16'))
-TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '0.45'))
+# pulse：轉 1s → 停 1s 看骨架／確認黑框內是否指定人 → 不是再轉
+TURN_MODE = os.getenv('TURN_MODE', 'pulse').strip().lower() or 'pulse'
+TURN_BURST_SECONDS = float(os.getenv('TURN_BURST_SECONDS', '1.0'))
+TURN_SETTLE_SECONDS = float(os.getenv('TURN_SETTLE_SECONDS', '1.0'))
 STEER_MIN_HOLD_SECONDS = float(os.getenv('STEER_MIN_HOLD_SECONDS', '0.12'))
 FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
@@ -708,6 +706,17 @@ def _remember_lock_pose(person: dict) -> None:
   lock_miss_since = None
 
 
+def _person_lock_sim(person: dict) -> float:
+  """與鎖定衣物 HSV 模板相似度（無模板回 -1）。"""
+  if locked_target_hist is None:
+    return -1.0
+  return max(
+      hist_similarity(locked_target_hist, clothing_hist(person)),
+      hist_similarity(locked_target_hist_upper, person.get('hist_upper')),
+      hist_similarity(locked_target_hist, person.get('hist_lower')),
+  )
+
+
 def _bbox_center_dist(a: tuple[int, int, int, int] | None, b: tuple[int, int, int, int] | None) -> float:
   if a is None or b is None:
     return 1.0
@@ -838,13 +847,20 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
       pos_err = abs(float(p['offset']) - float(last_lock_offset))
       bbox_err = _bbox_center_dist(last_lock_bbox, tuple(p['bbox']))
       pos_score = 1.0 - min(1.0, 0.7 * pos_err + 0.5 * bbox_err)
-      # 很靠近上次位置：外觀門檻再降一檔（偏角度／模糊常見）
-      local_thr = thr * 0.85 if pos_err < 0.28 else thr
+      in_black = abs(float(p['offset'])) <= abs(CENTER_DEADZONE)
+      if in_black:
+        local_thr = thr * 0.72
+      elif pos_err < 0.28:
+        local_thr = thr * 0.85
+      else:
+        local_thr = thr
       if sim < local_thr:
-        if pos_err < 0.22 and sim >= thr * 0.7:
+        if (in_black or pos_err < 0.22) and sim >= thr * 0.65:
           near_only.append((sim + LOCK_POS_PENALTY * (pos_score - 0.5), sim, p))
         continue
       score = sim + LOCK_POS_PENALTY * (pos_score - 0.5)
+      if in_black:
+        score += 0.12
       scored.append((score, sim, p))
     pool = scored if scored else near_only
     if pool:
@@ -941,25 +957,35 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
   last_turn_cmd_at = now
   last_center_cmd = need
 
-  # continuous：不數秒，人進黑線／EXIT 停轉帶才停（上面已判斷）
+  # continuous：人進黑線才停（上面已判斷）
   if TURN_MODE != 'pulse':
     return need, f'center-first {need} zone aim={aim_mode_note} off={offset:+.2f}'
 
+  # pulse：轉 TURN_BURST → 停 TURN_SETTLE 看骨架／黑框確認
   if turn_pulse_dir != need:
     turn_pulse_dir = need
     turn_pulse_phase = 'burst'
-    turn_pulse_until = now + TURN_BURST_SECONDS
+    turn_pulse_until = now + max(0.2, TURN_BURST_SECONDS)
 
   if now >= turn_pulse_until:
     if turn_pulse_phase == 'burst':
       turn_pulse_phase = 'settle'
-      turn_pulse_until = now + TURN_SETTLE_SECONDS
+      turn_pulse_until = now + max(0.2, TURN_SETTLE_SECONDS)
     else:
+      # 停看結束仍不在黑框 → 再轉 1 秒
       turn_pulse_phase = 'burst'
-      turn_pulse_until = now + TURN_BURST_SECONDS
+      turn_pulse_until = now + max(0.2, TURN_BURST_SECONDS)
 
   if turn_pulse_phase == 'settle':
-    return 'S', f'center-first settle after {need} off={offset:+.2f}'
+    # 停看期間：人已進黑框 → 視為確認到位，結束轉向
+    if abs(offset) <= enter:
+      _reset_steer_pulse()
+      return None, f'settle confirm in-black-box off={offset:+.2f}'
+    left = max(0.0, turn_pulse_until - now)
+    return 'S', (
+        f'center-first settle {left:.1f}s look-skel '
+        f'after {need} off={offset:+.2f}'
+    )
   return need, f'center-first {need} pulse aim={aim_mode_note} off={offset:+.2f}'
 
 
@@ -1170,11 +1196,15 @@ def decide_command(
     now: float | None = None,
     people_visible: int = 0,
     nearest_offset: float = 0.0,
+    nearest_hsv_sim: float = -1.0,
+    zone_hsv_sim: float = -1.0,
+    zone_offset: float | None = None,
 ) -> tuple[str, str, bool]:
   global last_seen_offset, last_bias_dir, target_lost_since, search_spin_since
   global search_exhausted, stuck_forward_since, stuck_dist_ref, follow_recovery_note
   global follow_engage_at, search_bias_cmd, search_spin_flipped
   global person_clear_side, person_recentered
+  global turn_pulse_phase, turn_pulse_until, turn_pulse_dir
 
   if now is None:
     now = time.time()
@@ -1183,6 +1213,8 @@ def decide_command(
   sign = OFFSET_SIGN if OFFSET_SIGN != 0 else 1.0
   offset = float(offset) * sign
   nearest_offset = float(nearest_offset) * sign
+  if zone_offset is not None:
+    zone_offset = float(zone_offset) * sign
 
   if fall_emergency:
     follow_recovery_note = ''
@@ -1220,24 +1252,50 @@ def decide_command(
       left = LOCK_MISS_GRACE_SECONDS - (now - lock_miss_since)
       follow_recovery_note = f'lock occluded hold {left:.1f}s'
       return 'S', follow_recovery_note, False
-    # 寬限後且畫面有人：只允許跟「靠近上次鎖定位置」者，避免橫切路人
+    # 寬限後：黑框內疑似人先 HSV 確認；是指定人才跟，不是則停（pulse 會再轉）
     if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
-      # nearest_offset 已在控制迴圈依 last_seen／last_lock 選過
-      if abs(float(nearest_offset) - float(last_lock_offset)) > 0.45:
-        follow_recovery_note = 'soft-lock skip far passerby'
+      use_off = None
+      use_note = ''
+      # 停看／一般：黑框內且衣物夠像 → 確認指定人
+      if (
+          zone_offset is not None
+          and zone_hsv_sim >= HSV_REID_REACQUIRE
+      ):
+        use_off = float(zone_offset)
+        use_note = f'zone verify sim={zone_hsv_sim:.2f} off={use_off:+.2f}'
+      elif (
+          abs(float(nearest_offset) - float(last_lock_offset)) <= 0.45
+          and nearest_hsv_sim >= HSV_REID_REACQUIRE
+      ):
+        use_off = float(nearest_offset)
+        use_note = f'soft-lock hsv={nearest_hsv_sim:.2f} off={use_off:+.2f}'
+      else:
+        # 黑框有人但不像指定人 → 不跟；pulse settle 結束後會再轉
+        if zone_offset is not None and zone_hsv_sim >= 0:
+          follow_recovery_note = (
+              f'zone reject sim={zone_hsv_sim:.2f} '
+              f'(not target) hold'
+          )
+          # 不像指定人：立刻再轉 1 秒（不要死等 settle 結束）
+          turn_pulse_phase = 'burst'
+          turn_pulse_until = now + max(0.2, TURN_BURST_SECONDS)
+          again = turn_pulse_dir or last_center_cmd or 'L'
+          turn_pulse_dir = again
+          return again, follow_recovery_note + ' → turn again', False
+        follow_recovery_note = 'soft-lock skip (no hsv match)'
         return _recover_when_target_lost(now)
-      follow_recovery_note = f'soft-lock near last lock off={nearest_offset:+.2f}'
-      last_seen_offset = float(nearest_offset)
+
+      follow_recovery_note = use_note
+      last_seen_offset = use_off
       offset_history.append((now, last_seen_offset))
       _update_person_exit_side(last_seen_offset)
-      # soft-lock 成功跟回 → 清搜尋狀態
       target_lost_since = None
       search_spin_since = None
       search_bias_cmd = None
       search_spin_flipped = False
       search_exhausted = False
       cmd, status, nxt = _follow_centered_motion(
-          nearest_offset, distance, dist_ok, prev_forward, now, 'soft',
+          use_off, distance, dist_ok, prev_forward, now, 'soft',
           tof_mm=tof_mm, tof_age=tof_age,
       )
     else:
@@ -1447,11 +1505,11 @@ def draw_hud(
   half_enter = int(CENTER_DEADZONE * (w / 2))
   half_exit = int(CENTER_EXIT * (w / 2))
 
-  # 黑線：偏出才開始轉；灰線：進入就停轉（防過衝）
-  cv2.line(frame, (cx - half_enter, 0), (cx - half_enter, h), (70, 70, 70), 2)
-  cv2.line(frame, (cx + half_enter, 0), (cx + half_enter, h), (70, 70, 70), 2)
-  cv2.line(frame, (cx - half_exit, 0), (cx - half_exit, h), (140, 140, 140), 1)
-  cv2.line(frame, (cx + half_exit, 0), (cx + half_exit, h), (140, 140, 140), 1)
+  # 黑框加粗：停看時確認人體是否在框內
+  cv2.line(frame, (cx - half_enter, 0), (cx - half_enter, h), (40, 40, 40), 4)
+  cv2.line(frame, (cx + half_enter, 0), (cx + half_enter, h), (40, 40, 40), 4)
+  cv2.line(frame, (cx - half_exit, 0), (cx - half_exit, h), (120, 120, 120), 2)
+  cv2.line(frame, (cx + half_exit, 0), (cx + half_exit, h), (120, 120, 120), 2)
   cv2.line(frame, (cx, 0), (cx, h), (0, 220, 255), 1)
 
   follow_zh = '跟隨中' if following else '待機'
@@ -1614,12 +1672,23 @@ def control_loop() -> None:
 
       need_lock = locked is None
       nearest_off = 0.0
+      nearest_sim = -1.0
+      zone_off = None
+      zone_sim = -1.0
       if people:
         # soft-lock：靠近上次鎖定位置／最後方位，不要撿橫切過中央的路人
         ref = float(last_lock_offset if locked_target_id is not None else last_seen_offset)
-        nearest_off = _smooth_offset(
-            float(min(people, key=lambda p: abs(float(p['offset']) - ref))['offset'])
-        )
+        nearest_p = min(people, key=lambda p: abs(float(p['offset']) - ref))
+        nearest_off = _smooth_offset(float(nearest_p['offset']))
+        nearest_sim = _person_lock_sim(nearest_p)
+        # 黑框內最佳衣物相似度（停看確認指定人）
+        zone_people = [
+            p for p in people if abs(float(p['offset'])) <= abs(CENTER_DEADZONE)
+        ]
+        if zone_people:
+          best_z = max(zone_people, key=_person_lock_sim)
+          zone_sim = _person_lock_sim(best_z)
+          zone_off = float(best_z['offset'])
       cmd, status, next_forward = decide_command(
           has_person,
           offset,
@@ -1634,6 +1703,9 @@ def control_loop() -> None:
           now=now,
           people_visible=len(people),
           nearest_offset=nearest_off,
+          nearest_hsv_sim=nearest_sim,
+          zone_hsv_sim=zone_sim,
+          zone_offset=zone_off,
       )
       if following and cmd in {'L', 'R', 'Z', 'V'}:
         print(
