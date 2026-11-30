@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-search-bias'
+APP_VERSION = 'fall-follow-2026-11-30-bias-first'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -75,9 +75,9 @@ FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
 FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
 # 平滑太重會讓過衝後 last_seen 還停在舊側
 OFFSET_SMOOTH = float(os.getenv('OFFSET_SMOOTH', '0.35'))
-# continuous 單次最長轉多久就強制停看，降低過衝
-CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '0.55'))
-CONT_SETTLE_SECONDS = float(os.getenv('CONT_SETTLE_SECONDS', '0.28'))
+# continuous 單次最長轉多久就強制停看（太短會「根本沒轉」）
+CONT_TURN_MAX_SECONDS = float(os.getenv('CONT_TURN_MAX_SECONDS', '1.20'))
+CONT_SETTLE_SECONDS = float(os.getenv('CONT_SETTLE_SECONDS', '0.35'))
 SOFT_LOCK_WHEN_VISIBLE = os.getenv('SOFT_LOCK_WHEN_VISIBLE', '1').strip() not in {
     '0',
     'false',
@@ -124,15 +124,15 @@ if _hsv_search_legacy:
   except ValueError:
     pass
 LOST_GRACE_SECONDS = float(os.getenv('LOST_GRACE_SECONDS', '0.35'))
-# 遺失後先依最後方位小轉，再自轉（勿一遺失就 Z）；偏轉勿太久
-SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '1.4'))
+# 遺失後「一定」先往離開方向微轉，再自轉（bias_dir 不可為空而跳過）
+SEARCH_BIAS_SECONDS = float(os.getenv('SEARCH_BIAS_SECONDS', '2.5'))
 LOST_SPIN_DIRECT = os.getenv('LOST_SPIN_DIRECT', '0').strip() not in {'0', 'false', 'False'}
 # 搜尋自轉總時長（過長會轉 180° 往後看）
-Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '7.0'))
-# 搜尋自轉：短 burst → 停偵測；逾半時長改反方向，避免單向轉過頭
-SEARCH_SPIN_BURST_SECONDS = float(os.getenv('SEARCH_SPIN_BURST_SECONDS', '1.3'))
+Z_TIMEOUT_SECONDS = float(os.getenv('Z_TIMEOUT_SECONDS', '5.0'))
+# 搜尋自轉：短 burst → 停偵測；中途改反方向
+SEARCH_SPIN_BURST_SECONDS = float(os.getenv('SEARCH_SPIN_BURST_SECONDS', '1.0'))
 SEARCH_SPIN_SETTLE_SECONDS = float(os.getenv('SEARCH_SPIN_SETTLE_SECONDS', '0.70'))
-SEARCH_SPIN_FLIP_SECONDS = float(os.getenv('SEARCH_SPIN_FLIP_SECONDS', '3.5'))
+SEARCH_SPIN_FLIP_SECONDS = float(os.getenv('SEARCH_SPIN_FLIP_SECONDS', '2.2'))
 STUCK_SECONDS = float(os.getenv('STUCK_SECONDS', '4.0'))
 STUCK_DIST_EPS = float(os.getenv('STUCK_DIST_EPS', '0.15'))
 AVOID_MM = int(os.getenv('AVOID_MM', '450'))
@@ -189,6 +189,7 @@ search_spin_phase = 'burst'  # 'burst' | 'settle'
 search_spin_until = 0.0
 search_spin_cmd = 'Z'  # 'Z' 正轉 | 'V' 反轉
 search_spin_flipped = False
+search_bias_cmd: str | None = None  # 遺失當下鎖死的微轉方向 L/R
 search_exhausted = False
 stuck_forward_since: float | None = None
 stuck_dist_ref: float | None = None
@@ -965,8 +966,8 @@ def _center_first_turn(offset: float, now: float) -> tuple[str | None, str]:
   return need, f'center-first {need} pulse aim={aim_mode_note} off={offset:+.2f}'
 
 
-def _bias_dir_from_last_seen(now: float | None = None) -> str | None:
-  """失去目標時決定搜尋側：用近期 offset 趨勢，避免 continuous 過衝後還往舊側找。"""
+def _bias_dir_from_last_seen(now: float | None = None) -> str:
+  """失去目標時決定搜尋側：永遠回傳 L 或 R（不可 None，否則會跳過微轉直接自轉）。"""
   if now is None:
     now = time.time()
   recent = [o for t, o in offset_history if (now - t) <= 0.7]
@@ -1002,35 +1003,40 @@ def _bias_dir_from_last_seen(now: float | None = None) -> str | None:
       return 'R'
 
   # 明顯在邊緣：直接信最後位置
-  if last_seen_offset < -0.18:
+  if last_seen_offset < -0.12:
     return 'L'
-  if last_seen_offset > 0.18:
+  if last_seen_offset > 0.12:
     return 'R'
 
   # 剛在置中轉向且最後位置含糊 → 多半已過衝到對面
-  if last_center_cmd in {'L', 'R'} and (now - last_turn_cmd_at) < 2.0:
-    if abs(last_seen_offset) < 0.28:
+  if last_center_cmd in {'L', 'R'} and (now - last_turn_cmd_at) < 2.5:
+    if abs(last_seen_offset) < 0.35:
       return 'L' if last_center_cmd == 'R' else 'R'
 
-  if last_seen_offset < -0.06:
+  if last_seen_offset < -0.02:
     return 'L'
-  if last_seen_offset > 0.06:
+  if last_seen_offset > 0.02:
     return 'R'
-  return last_bias_dir
+  if last_bias_dir in {'L', 'R'}:
+    return last_bias_dir
+  if last_center_cmd in {'L', 'R'}:
+    return last_center_cmd
+  return 'L'
 
 
 def _search_spin_dir_cmd(now: float | None = None) -> str:
   """依失去前方位選正轉 Z 或反轉 V。"""
-  bias = _bias_dir_from_last_seen(now)
+  bias = search_bias_cmd or _bias_dir_from_last_seen(now)
   if bias == 'R':
     return 'V'
   return 'Z'
 
 
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """出畫：停 → 往正確側偏轉 → 短脈衝自轉（逾半改反方向，避免轉 180°）。"""
+  """出畫：停 → 必做離開方向微轉 → 短脈衝自轉。"""
   global target_lost_since, search_spin_since, search_exhausted, follow_recovery_note
   global search_spin_phase, search_spin_until, search_spin_cmd, search_spin_flipped
+  global search_bias_cmd
 
   _reset_steer_pulse()
 
@@ -1040,6 +1046,14 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     search_spin_phase = 'burst'
     search_spin_until = 0.0
     search_spin_flipped = False
+    # 遺失當下鎖死微轉方向（遮擋階段可能已先鎖）
+    if search_bias_cmd not in {'L', 'R'}:
+      search_bias_cmd = _bias_dir_from_last_seen(now)
+    print(
+        f'🔎 lost → bias lock {search_bias_cmd} '
+        f'off={last_seen_offset:+.2f} turn={last_center_cmd}',
+        flush=True,
+    )
 
   if search_exhausted:
     follow_recovery_note = 'search exhausted: hold S (re-acquire or unlock)'
@@ -1052,13 +1066,16 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     return 'S', follow_recovery_note, False
 
   after_grace = lost_for - LOST_GRACE_SECONDS
-  bias_dir = _bias_dir_from_last_seen(now)
+  bias_dir = search_bias_cmd or _bias_dir_from_last_seen(now)
+  if bias_dir not in {'L', 'R'}:
+    bias_dir = 'L'
+    search_bias_cmd = 'L'
 
-  # 預設：先往正確側小轉；LOST_SPIN_DIRECT=1 才幾乎立刻自轉
+  # 一定先微轉；LOST_SPIN_DIRECT=1 才幾乎立刻自轉
   bias_window = 0.25 if LOST_SPIN_DIRECT else SEARCH_BIAS_SECONDS
-  if after_grace < bias_window and bias_dir in {'L', 'R'}:
+  if after_grace < bias_window:
     follow_recovery_note = (
-        f'search bias {bias_dir} {after_grace:.1f}s '
+        f'search bias {bias_dir} {after_grace:.1f}/{bias_window:.1f}s '
         f'(last off={last_seen_offset:+.2f} turn={last_center_cmd})'
     )
     return bias_dir, follow_recovery_note, False
@@ -1069,6 +1086,7 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     search_spin_phase = 'burst'
     search_spin_until = now + max(0.2, SEARCH_SPIN_BURST_SECONDS)
     search_spin_flipped = False
+    print(f'🔄 bias done → search spin {search_spin_cmd}', flush=True)
 
   spun = now - search_spin_since
   if spun >= Z_TIMEOUT_SECONDS:
@@ -1077,10 +1095,10 @@ def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
     print(f'⚠️ {follow_recovery_note}', flush=True)
     return 'S', follow_recovery_note, False
 
-  # 單向轉太久會背對目標：逾半時長改反轉
+  # 單向轉太久會背對目標：中途改反轉
   if (
       not search_spin_flipped
-      and spun >= max(1.5, SEARCH_SPIN_FLIP_SECONDS)
+      and spun >= max(1.2, SEARCH_SPIN_FLIP_SECONDS)
   ):
     search_spin_cmd = 'V' if search_spin_cmd == 'Z' else 'Z'
     search_spin_flipped = True
@@ -1211,7 +1229,7 @@ def decide_command(
 ) -> tuple[str, str, bool]:
   global last_seen_offset, last_bias_dir, target_lost_since, search_spin_since
   global search_exhausted, stuck_forward_since, stuck_dist_ref, follow_recovery_note
-  global follow_engage_at
+  global follow_engage_at, search_bias_cmd, search_spin_flipped
 
   if now is None:
     now = time.time()
@@ -1229,6 +1247,7 @@ def decide_command(
   if not following:
     target_lost_since = None
     search_spin_since = None
+    search_bias_cmd = None
     search_exhausted = False
     stuck_forward_since = None
     follow_recovery_note = ''
@@ -1251,10 +1270,19 @@ def decide_command(
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
-    # 指定人被擋住的寬限內：停住，不要改跟路人（soft-lock 會搶鎖）
+    # 指定人被擋住的寬限內：停住，但先鎖微轉方向（稍後 recover 要用）
     if lock_miss_since is not None and (now - lock_miss_since) < LOCK_MISS_GRACE_SECONDS:
+      if search_bias_cmd is None:
+        search_bias_cmd = _bias_dir_from_last_seen(now)
+        print(
+            f'🔎 occlude → bias lock {search_bias_cmd} '
+            f'off={last_seen_offset:+.2f}',
+            flush=True,
+        )
       left = LOCK_MISS_GRACE_SECONDS - (now - lock_miss_since)
-      follow_recovery_note = f'lock occluded hold {left:.1f}s (keep id)'
+      follow_recovery_note = (
+          f'lock occluded hold {left:.1f}s (bias={search_bias_cmd})'
+      )
       return 'S', follow_recovery_note, False
     # 寬限後且畫面有人：只允許跟「靠近上次鎖定位置」者，避免橫切路人
     if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
@@ -1269,6 +1297,12 @@ def decide_command(
         last_bias_dir = 'L'
       elif nearest_offset > 0.06:
         last_bias_dir = 'R'
+      # soft-lock 成功跟回 → 清搜尋狀態
+      target_lost_since = None
+      search_spin_since = None
+      search_bias_cmd = None
+      search_spin_flipped = False
+      search_exhausted = False
       cmd, status, nxt = _follow_centered_motion(
           nearest_offset, distance, dist_ok, prev_forward, now, 'soft',
           tof_mm=tof_mm, tof_age=tof_age,
@@ -1284,6 +1318,7 @@ def decide_command(
       last_bias_dir = 'R'
     target_lost_since = None
     search_spin_since = None
+    search_bias_cmd = None
     search_spin_flipped = False
     search_exhausted = False
     follow_recovery_note = ''
@@ -2167,13 +2202,14 @@ def media_files(subpath: str):
 @app.route('/start_follow')
 def start_follow():
   global is_following, follow_engage_at, search_exhausted
-  global target_lost_since, search_spin_since
+  global target_lost_since, search_spin_since, search_bias_cmd
   with state_lock:
     is_following = True
     follow_engage_at = time.time()
     search_exhausted = False
     target_lost_since = None
     search_spin_since = None
+    search_bias_cmd = None
   _reset_steer_pulse()
   # 開啟跟隨先停穩，不要再送測試自轉 Z（舊版會一開跟隨就左轉丟目標）
   motor.send('S', force=True)
@@ -2230,7 +2266,7 @@ def api_lock_center():
 @app.route('/api/unlock_target', methods=['POST', 'GET'])
 def api_unlock_target():
   global locked_target_id, locked_target_hist, locked_target_hist_upper, gesture_raise_since
-  global target_lost_since, search_spin_since, search_exhausted
+  global target_lost_since, search_spin_since, search_exhausted, search_bias_cmd
   global stuck_forward_since, stuck_dist_ref, follow_recovery_note
   global lock_miss_since, last_lock_offset, last_lock_bbox
   with state_lock:
@@ -2240,6 +2276,7 @@ def api_unlock_target():
     gesture_raise_since.clear()
     target_lost_since = None
     search_spin_since = None
+    search_bias_cmd = None
     search_exhausted = False
     stuck_forward_since = None
     stuck_dist_ref = None
