@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 import line_media as fall  # noqa: E402
 
-APP_VERSION = 'fall-follow-2026-11-30-cont-1.2'
+APP_VERSION = 'fall-follow-2026-11-30-lost-stop'
 
 # --- 硬體 / 網路 ---
 CAMERA_INDEX = int(os.getenv('CAMERA_INDEX', '0'))
@@ -60,17 +60,17 @@ MOTOR_BAUD = int(
 MOTOR_VIA_UWB = MOTOR_SERIAL_PORT == UWB_SERIAL_PORT
 
 # --- 跟隨參數 ---
-START_DIST = float(os.getenv('START_DIST', '3.0'))
-STOP_DIST = float(os.getenv('STOP_DIST', '2.8'))
+START_DIST = float(os.getenv('START_DIST', '2.8'))
+STOP_DIST = float(os.getenv('STOP_DIST', '2.5'))
 # UWB 若偏大（實際更近），設負值校正，例如 -0.8
 UWB_DIST_OFFSET_M = float(os.getenv('UWB_DIST_OFFSET_M', '0'))
 # 正前 ToF 近於此 mm 也禁止 F（UWB 偏大時保命；VL53 有效約 2m 內）
 FOLLOW_TOF_STOP_MM = int(os.getenv('FOLLOW_TOF_STOP_MM', '1600'))
 # ===== 置中優先：人在畫面內先慢速轉到中央，再談前進 =====
 # 黑線＝DEADZONE（偏出才開始轉）；內層灰線＝EXIT（進入就停轉，防過衝左右晃）
-CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.38'))  # 黑線加寬
-CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.32'))  # 提早停轉，避免 continuous 轉過頭
-FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.26'))
+CENTER_DEADZONE = float(os.getenv('CENTER_DEADZONE', '0.26'))  # 置中黑線變窄
+CENTER_EXIT = float(os.getenv('CENTER_EXIT', '0.20'))  # 對應變窄的停轉帶
+FORWARD_OFFSET_MAX = float(os.getenv('FORWARD_OFFSET_MAX', '0.18'))
 FEET_DEADZONE_SCALE = float(os.getenv('FEET_DEADZONE_SCALE', '1.15'))
 FORWARD_AFTER_TURN_SECONDS = float(os.getenv('FORWARD_AFTER_TURN_SECONDS', '0.40'))
 # 平滑太重會讓過衝後 last_seen 還停在舊側
@@ -95,7 +95,7 @@ FOLLOW_SETTLE_SECONDS = float(os.getenv('FOLLOW_SETTLE_SECONDS', '0.8'))
 AIM_FEET = os.getenv('AIM_FEET', '1').strip() not in {'0', 'false', 'False'}
 KP_AIM_CONF = float(os.getenv('KP_AIM_CONF', '0.18'))
 KP_FEET_CONF = float(os.getenv('KP_FEET_CONF', '0.12'))
-YOLO_CONF = float(os.getenv('YOLO_CONF', '0.25'))
+YOLO_CONF = float(os.getenv('YOLO_CONF', '0.20'))  # 略降，模糊時較易仍抓到人
 UWB_STALE_SECONDS = float(os.getenv('UWB_STALE_SECONDS', '1.0'))
 TOF_STALE_SECONDS = float(os.getenv('TOF_STALE_SECONDS', '1.0'))
 CMD_INTERVAL_SECONDS = float(os.getenv('CMD_INTERVAL_SECONDS', '0.12'))
@@ -107,17 +107,17 @@ YOLO_IMGSZ = int(os.getenv('YOLO_IMGSZ', '320'))
 STOP_FOLLOW_ON_FALL = os.getenv('STOP_FOLLOW_ON_FALL', '1').strip() not in {'0', 'false', 'False'}
 ENABLE_GESTURE_LOCK = os.getenv('ENABLE_GESTURE_LOCK', '1').strip() not in {'0', 'false', 'False'}
 GESTURE_LOCK_SECONDS = float(os.getenv('GESTURE_LOCK_SECONDS', '1.2'))
-# HSV：正常更新門檻／遺失重認門檻（舊版遺失時反而用 0.72 更嚴 → 紫色也認不回）
-HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.55'))
-HSV_REID_REACQUIRE = float(os.getenv('HSV_REID_REACQUIRE', '0.42'))
-HSV_REID_MARGIN = float(os.getenv('HSV_REID_MARGIN', '0.10'))
-HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.40'))
+# HSV：放寬角度／模糊時仍認回同一人（模板仍是鎖定當下的衣物色）
+HSV_REID_THRESHOLD = float(os.getenv('HSV_REID_THRESHOLD', '0.48'))
+HSV_REID_REACQUIRE = float(os.getenv('HSV_REID_REACQUIRE', '0.30'))
+HSV_REID_MARGIN = float(os.getenv('HSV_REID_MARGIN', '0.06'))
+HSV_ID_VERIFY = float(os.getenv('HSV_ID_VERIFY', '0.25'))
 # 鎖定 ID 還在畫面時：外觀再差也先黏住（避免路人搶鎖）
 LOCK_STICKY_ID = os.getenv('LOCK_STICKY_ID', '1').strip() not in {'0', 'false', 'False'}
-# 指定人被擋住／丟 ID 後，多久內禁止改認別人
-LOCK_MISS_GRACE_SECONDS = float(os.getenv('LOCK_MISS_GRACE_SECONDS', '1.2'))
+# 指定人被擋住／丟 ID 後，多久內禁止改認別人（模糊掉幀先撐住）
+LOCK_MISS_GRACE_SECONDS = float(os.getenv('LOCK_MISS_GRACE_SECONDS', '2.5'))
 # 重認時：離上次位置太遠的人扣分（路人橫切中央也不該贏）
-LOCK_POS_PENALTY = float(os.getenv('LOCK_POS_PENALTY', '0.55'))
+LOCK_POS_PENALTY = float(os.getenv('LOCK_POS_PENALTY', '0.65'))
 # 相容舊 .env 名稱（若仍寫 HSV_REID_SEARCH 則當重認門檻用）
 _hsv_search_legacy = os.getenv('HSV_REID_SEARCH', '').strip()
 if _hsv_search_legacy:
@@ -791,8 +791,11 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         hist_similarity(locked_target_hist, id_hit.get('hist_lower')),
     )
     if LOCK_STICKY_ID:
-      # ID 仍在就回傳指定人；只在外觀夠像時更新模板
-      if sim >= HSV_REID_THRESHOLD and clothing_hist(id_hit) is not None:
+      # ID 仍在就死黏；門檻放寬更新模板，角度／光線變了也能跟上
+      if (
+          clothing_hist(id_hit) is not None
+          and sim >= min(HSV_REID_THRESHOLD, HSV_REID_REACQUIRE + 0.08)
+      ):
         _set_lock_template(id_hit)
       _remember_lock_pose(id_hit)
       return id_hit, f'locked sticky id={locked_target_id} sim={sim:.2f}'
@@ -819,11 +822,11 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
         f'{miss_for:.1f}s/{LOCK_MISS_GRACE_SECONDS:.1f}s'
     )
 
-  # 寬限過後才 HSV 重認：偏好「還在上次位置附近」且明顯勝出
+  # 寬限過後才 HSV 重認：偏好「還在上次位置附近」；單人近距離可更寬鬆
   if locked_target_hist is not None and people:
-    lost = True
     thr = HSV_REID_REACQUIRE
     scored: list[tuple[float, float, dict]] = []
+    near_only: list[tuple[float, float, dict]] = []
     for p in people:
       if p['track_id'] is None:
         continue
@@ -832,20 +835,23 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
           hist_similarity(locked_target_hist_upper, p.get('hist_upper')),
           hist_similarity(locked_target_hist, p.get('hist_lower')),
       )
-      if sim < thr:
-        continue
-      # 靠近上次鎖定位置加分；離很遠（橫切路人）重罰
       pos_err = abs(float(p['offset']) - float(last_lock_offset))
       bbox_err = _bbox_center_dist(last_lock_bbox, tuple(p['bbox']))
       pos_score = 1.0 - min(1.0, 0.7 * pos_err + 0.5 * bbox_err)
+      # 很靠近上次位置：外觀門檻再降一檔（偏角度／模糊常見）
+      local_thr = thr * 0.85 if pos_err < 0.28 else thr
+      if sim < local_thr:
+        if pos_err < 0.22 and sim >= thr * 0.7:
+          near_only.append((sim + LOCK_POS_PENALTY * (pos_score - 0.5), sim, p))
+        continue
       score = sim + LOCK_POS_PENALTY * (pos_score - 0.5)
       scored.append((score, sim, p))
-    if scored:
-      scored.sort(key=lambda x: x[0], reverse=True)
-      best_score, best_sim, best_p = scored[0]
-      if len(scored) > 1 and (best_score - scored[1][0]) < HSV_REID_MARGIN:
+    pool = scored if scored else near_only
+    if pool:
+      pool.sort(key=lambda x: x[0], reverse=True)
+      best_score, best_sim, best_p = pool[0]
+      if len(pool) > 1 and (best_score - pool[1][0]) < HSV_REID_MARGIN:
         return None, f'locked id={locked_target_id} LOST (ambiguous reid)'
-      # 位置差太大且外觀只是勉強過門檻 → 不換人
       if (
           abs(float(best_p['offset']) - float(last_lock_offset)) > 0.55
           and best_sim < HSV_REID_THRESHOLD
@@ -854,12 +860,12 @@ def resolve_locked_target(people: list[dict], frame: np.ndarray) -> tuple[dict |
       old = locked_target_id
       locked_target_id = best_p['track_id']
       search_exhausted = False
-      if best_p.get('hist_upper') is not None and best_sim >= HSV_REID_THRESHOLD:
+      if best_p.get('hist_upper') is not None and best_sim >= HSV_REID_REACQUIRE:
         _set_lock_template(best_p)
       _remember_lock_pose(best_p)
       print(
           f'🔁 HSV 衣物重認: {old} → {locked_target_id} '
-          f'(sim={best_sim:.2f}, thr={thr:.2f}, lost={lost})',
+          f'(sim={best_sim:.2f}, thr={thr:.2f})',
           flush=True,
       )
       return best_p, f're-id {old}->{locked_target_id}'
@@ -1064,101 +1070,21 @@ def _search_spin_dir_cmd(now: float | None = None) -> str:
 
 
 def _recover_when_target_lost(now: float) -> tuple[str, str, bool]:
-  """出畫：停 → 必做離開方向微轉 → 短脈衝自轉。"""
-  global target_lost_since, search_spin_since, search_exhausted, follow_recovery_note
-  global search_spin_phase, search_spin_until, search_spin_cmd, search_spin_flipped
-  global search_bias_cmd
+  """目標丟失：只停住，不再偏轉／自轉搜尋。"""
+  global target_lost_since, follow_recovery_note, search_spin_since, search_bias_cmd
 
   _reset_steer_pulse()
-
   if target_lost_since is None:
     target_lost_since = now
     search_spin_since = None
-    search_spin_phase = 'burst'
-    search_spin_until = 0.0
-    search_spin_flipped = False
-    # 遺失當下鎖死微轉方向（遮擋階段可能已先鎖）
-    if search_bias_cmd not in {'L', 'R'}:
-      search_bias_cmd = _bias_dir_from_last_seen(now)
+    search_bias_cmd = None
     print(
-        f'🔎 lost → bias lock {search_bias_cmd} '
-        f'off={last_seen_offset:+.2f} side={person_clear_side} '
-        f'recentered={person_recentered} turn={last_center_cmd}',
+        f'🛑 target lost → hold S '
+        f'(off={last_seen_offset:+.2f} side={person_clear_side})',
         flush=True,
     )
-
-  if search_exhausted:
-    follow_recovery_note = 'search exhausted: hold S (re-acquire or unlock)'
-    return 'S', follow_recovery_note, False
-
-  lost_for = now - target_lost_since
-
-  if lost_for < LOST_GRACE_SECONDS:
-    follow_recovery_note = f'lost grace {lost_for:.1f}s hold'
-    return 'S', follow_recovery_note, False
-
-  after_grace = lost_for - LOST_GRACE_SECONDS
-  bias_dir = search_bias_cmd or _bias_dir_from_last_seen(now)
-  if bias_dir not in {'L', 'R'}:
-    bias_dir = 'L'
-    search_bias_cmd = 'L'
-
-  # 一定先微轉；LOST_SPIN_DIRECT=1 才幾乎立刻自轉
-  bias_window = 0.25 if LOST_SPIN_DIRECT else SEARCH_BIAS_SECONDS
-  if after_grace < bias_window:
-    follow_recovery_note = (
-        f'search bias {bias_dir} {after_grace:.1f}/{bias_window:.1f}s '
-        f'(last off={last_seen_offset:+.2f} turn={last_center_cmd})'
-    )
-    return bias_dir, follow_recovery_note, False
-
-  if search_spin_since is None:
-    search_spin_since = now
-    search_spin_cmd = _search_spin_dir_cmd(now)
-    search_spin_phase = 'burst'
-    search_spin_until = now + max(0.2, SEARCH_SPIN_BURST_SECONDS)
-    search_spin_flipped = False
-    print(f'🔄 bias done → search spin {search_spin_cmd}', flush=True)
-
-  spun = now - search_spin_since
-  if spun >= Z_TIMEOUT_SECONDS:
-    search_exhausted = True
-    follow_recovery_note = f'spin timeout {spun:.0f}s -> S'
-    print(f'⚠️ {follow_recovery_note}', flush=True)
-    return 'S', follow_recovery_note, False
-
-  # 單向轉太久會背對目標：中途改反轉
-  if (
-      not search_spin_flipped
-      and spun >= max(1.2, SEARCH_SPIN_FLIP_SECONDS)
-  ):
-    search_spin_cmd = 'V' if search_spin_cmd == 'Z' else 'Z'
-    search_spin_flipped = True
-    search_spin_phase = 'burst'
-    search_spin_until = now + max(0.2, SEARCH_SPIN_BURST_SECONDS)
-    print(f'↩️ search spin flip -> {search_spin_cmd}', flush=True)
-
-  if now >= search_spin_until:
-    if search_spin_phase == 'burst':
-      search_spin_phase = 'settle'
-      search_spin_until = now + max(0.2, SEARCH_SPIN_SETTLE_SECONDS)
-    else:
-      search_spin_phase = 'burst'
-      search_spin_until = now + max(0.2, SEARCH_SPIN_BURST_SECONDS)
-
-  if search_spin_phase == 'settle':
-    left = max(0.0, search_spin_until - now)
-    follow_recovery_note = (
-        f'search settle {left:.1f}s detect after {search_spin_cmd} '
-        f'({spun:.1f}s)'
-    )
-    return 'S', follow_recovery_note, False
-
-  follow_recovery_note = (
-      f'search spin-{search_spin_cmd} burst '
-      f'{max(0.0, search_spin_until - now):.1f}s ({spun:.1f}s)'
-  )
-  return search_spin_cmd, follow_recovery_note, False
+  follow_recovery_note = 'target lost: hold S (no search spin)'
+  return 'S', follow_recovery_note, False
 
 
 def _stuck_recover(
@@ -1303,19 +1229,10 @@ def decide_command(
   if not has_person:
     stuck_forward_since = None
     stuck_dist_ref = None
-    # 指定人被擋住的寬限內：停住，但先鎖微轉方向（稍後 recover 要用）
+    # 指定人被擋住／模糊掉幀：寬限內停住等重認（不搜尋）
     if lock_miss_since is not None and (now - lock_miss_since) < LOCK_MISS_GRACE_SECONDS:
-      if search_bias_cmd is None:
-        search_bias_cmd = _bias_dir_from_last_seen(now)
-        print(
-            f'🔎 occlude → bias lock {search_bias_cmd} '
-            f'off={last_seen_offset:+.2f}',
-            flush=True,
-        )
       left = LOCK_MISS_GRACE_SECONDS - (now - lock_miss_since)
-      follow_recovery_note = (
-          f'lock occluded hold {left:.1f}s (bias={search_bias_cmd})'
-      )
+      follow_recovery_note = f'lock occluded hold {left:.1f}s'
       return 'S', follow_recovery_note, False
     # 寬限後且畫面有人：只允許跟「靠近上次鎖定位置」者，避免橫切路人
     if SOFT_LOCK_WHEN_VISIBLE and people_visible > 0:
